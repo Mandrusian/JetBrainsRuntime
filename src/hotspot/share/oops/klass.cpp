@@ -22,6 +22,7 @@
  *
  */
 
+#include "cds/aotCustomSystemLoaderLinker.hpp"
 #include "cds/archiveHeapLoader.hpp"
 #include "cds/cdsConfig.hpp"
 #include "cds/heapShared.hpp"
@@ -910,7 +911,15 @@ void Klass::restore_unshareable_info(ClassLoaderData* loader_data, Handle protec
   }
   // Add to class loader list first before creating the mirror
   // (same order as class file parsing)
-  loader_data->add_class(this);
+  // A repeated restore can find the class already on the loader's list.
+  if (!AOTCustomSystemLoaderLinker::is_resuming_restore() || !loader_data->contains_klass(this)) {
+    loader_data->add_class(this);
+  }
+  AOTCustomSystemLoaderLinker::maybe_pause_in_restore(this);
+  if (AOTCustomSystemLoaderLinker::should_inject_restore_failure(
+          this, AOTCustomSystemLoaderLinker::FAIL_MIRROR)) {
+    THROW_OOP(Universe::out_of_memory_error_java_heap());
+  }
 
   Handle loader(THREAD, loader_data->class_loader());
   ModuleEntry* module_entry = nullptr;

@@ -23,6 +23,7 @@
  */
 
 #include "cds/aotConstantPoolResolver.hpp"
+#include "cds/aotCustomSystemLoaderLinker.hpp"
 #include "cds/archiveBuilder.hpp"
 #include "cds/archiveHeapLoader.hpp"
 #include "cds/archiveHeapWriter.hpp"
@@ -395,6 +396,11 @@ void ConstantPool::restore_unshareable_info(TRAPS) {
   // Only create the new resolved references array if it hasn't been attempted before
   if (resolved_references() != nullptr) return;
 
+  if (AOTCustomSystemLoaderLinker::should_inject_restore_failure(pool_holder(),
+                                                                 AOTCustomSystemLoaderLinker::FAIL_REFS)) {
+    THROW_OOP(Universe::out_of_memory_error_java_heap());
+  }
+
   if (vmClasses::Object_klass_loaded()) {
     ClassLoaderData* loader_data = pool_holder()->class_loader_data();
 #if INCLUDE_CDS_JAVA_HEAP
@@ -505,6 +511,11 @@ void ConstantPool::remove_unshareable_entries() {
     int cp_tag = tag_at(cp_index).value();
     switch (cp_tag) {
     case JVM_CONSTANT_UnresolvedClass:
+      if (AOTCustomSystemLoaderLinker::try_preresolve_klass_entry(this, cp_index)) {
+        tag_at_put(cp_index, JVM_CONSTANT_Class);
+        ArchiveBuilder::alloc_stats()->record_klass_cp_entry(true, false);
+        break;
+      }
       ArchiveBuilder::alloc_stats()->record_klass_cp_entry(false, false);
       break;
     case JVM_CONSTANT_UnresolvedClassInError:

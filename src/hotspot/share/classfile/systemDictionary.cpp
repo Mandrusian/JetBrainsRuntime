@@ -23,6 +23,7 @@
  */
 
 #include "cds/aotClassLocation.hpp"
+#include "cds/aotCustomSystemLoaderLinker.hpp"
 #include "cds/cdsConfig.hpp"
 #include "cds/cds_globals.hpp"
 #include "cds/heapShared.hpp"
@@ -925,6 +926,13 @@ InstanceKlass* SystemDictionary::resolve_class_from_stream(
  InstanceKlass* k = nullptr;
 
 #if INCLUDE_CDS
+  if (!is_redefining) {
+    InstanceKlass* installed = AOTCustomSystemLoaderLinker::define_as_install(
+        class_name, class_loader, cl_info.protection_domain(), st, CHECK_NULL);
+    if (installed != nullptr) {
+      return installed;
+    }
+  }
   // FIXME: (DCEVM) what to do during redefinition?
   if (!CDSConfig::is_dumping_static_archive()) {
     k = SystemDictionaryShared::lookup_from_stream(class_name,
@@ -947,6 +955,19 @@ InstanceKlass* SystemDictionary::resolve_class_from_stream(
   assert(k != nullptr, "no klass created");
   Symbol* h_name = k->name();
   assert(class_name == nullptr || class_name == h_name, "name mismatch");
+
+#if INCLUDE_CDS
+  if (!is_redefining) {
+    // Install the archived class first so the ordinary define detects a duplicate.
+    AOTCustomSystemLoaderLinker::before_definition(h_name, class_loader, THREAD);
+    if (HAS_PENDING_EXCEPTION) {
+      if (!k->is_shared()) {
+        loader_data->add_to_deallocate_list(k);
+      }
+      return nullptr;
+    }
+  }
+#endif
 
   // Add class just loaded
   // If a class loader supports parallel classloading, handle parallel define requests.
@@ -1211,6 +1232,36 @@ InstanceKlass* SystemDictionary::load_shared_class(InstanceKlass* ik,
   return ik;
 }
 
+// Continue an earlier attempt without repeating its completed restore steps.
+// The linker handles ClassFileLoadHook before entering this method.
+InstanceKlass* SystemDictionary::restore_custom_set_class(InstanceKlass* ik,
+                                                          Handle class_loader,
+                                                          Handle protection_domain,
+                                                          PackageEntry* pkg_entry,
+                                                          bool resume,
+                                                          TRAPS) {
+  assert(ik->is_shared() && ik->defined_by_other_loaders(), "only for the custom system loader set");
+  assert(resume == AOTCustomSystemLoaderLinker::is_resuming_restore(), "sanity");
+  if (!resume) {
+    assert(!ik->is_unshareable_info_restored(), "shared class can be restored only once");
+    assert(Atomic::add(&ik->_shared_class_load_count, 1) == 1, "shared class loaded more than once");
+  }
+  if (!is_shared_class_visible(ik->name(), ik, pkg_entry, class_loader)) {
+    ik->set_shared_loading_failed();
+    return nullptr;
+  }
+  bool supers_ok = check_shared_class_super_types(ik, class_loader, CHECK_NULL);
+  if (!supers_ok) {
+    ik->set_shared_loading_failed();
+    return nullptr;
+  }
+  ClassLoaderData* loader_data = class_loader_data(class_loader);
+  ik->restore_unshareable_info(loader_data, protection_domain, pkg_entry, CHECK_NULL);
+  AOTCustomSystemLoaderLinker::adjust_for_redefinitions(ik);
+  load_shared_class_misc(ik, loader_data);
+  return ik;
+}
+
 void SystemDictionary::load_shared_class_misc(InstanceKlass* ik, ClassLoaderData* loader_data) {
   ik->print_class_load_logging(loader_data, nullptr, nullptr);
 
@@ -1342,6 +1393,9 @@ InstanceKlass* SystemDictionary::load_instance_class_impl(Symbol* class_name, Ha
 
     InstanceKlass* spec_klass = vmClasses::ClassLoader_klass();
 
+    assert(!AOTCustomSystemLoaderLinker::is_restoring(),
+           "no loader code runs while a class of the AOT-linked set is installed");
+
     // Call public unsynchronized loadClass(String) directly for all class loaders.
     // For parallelCapable class loaders, JDK >=7, loadClass(String, boolean) will
     // acquire a class-name based lock rather than the class loader object lock.
@@ -1378,6 +1432,11 @@ InstanceKlass* SystemDictionary::load_instance_class(Symbol* name,
                                                      TRAPS) {
 
   InstanceKlass* loaded_class = load_instance_class_impl(name, class_loader, CHECK_NULL);
+#if INCLUDE_CDS
+  if (loaded_class != nullptr) {
+    AOTCustomSystemLoaderLinker::check_loaded_class(name, class_loader, loaded_class, CHECK_NULL);
+  }
+#endif
 
   // If everything was OK (no exceptions, no null return value), and
   // class_loader is NOT the defining loader, do a little more bookkeeping.
@@ -1454,14 +1513,25 @@ void SystemDictionary::define_instance_class(InstanceKlass* k, InstanceKlass* ol
   // fail with an OutOfMemoryError (if it does, we will *not* put this
   // class in the dictionary and will not update the class hierarchy).
   // JVMTI FollowReferences needs to find the classes this way.
-  if (k->class_loader() != nullptr) {
+  // A retry can skip addClass if the previous attempt completed the call.
+  if (k->class_loader() != nullptr CDS_ONLY(&& !AOTCustomSystemLoaderLinker::is_added_to_loader(k))) {
+#if INCLUDE_CDS
+    if (AOTCustomSystemLoaderLinker::should_inject_restore_failure(k, AOTCustomSystemLoaderLinker::FAIL_ADDCLASS)) {
+      THROW(vmSymbols::java_lang_StackOverflowError());
+    }
+#endif
     methodHandle m(THREAD, Universe::loader_addClass_method());
     JavaValue result(T_VOID);
     JavaCallArguments args(class_loader);
     args.push_oop(Handle(THREAD, k->java_mirror()));
     JavaCalls::call(&result, m, &args, CHECK);
+#if INCLUDE_CDS
+    AOTCustomSystemLoaderLinker::note_added_to_loader(k);
+    if (AOTCustomSystemLoaderLinker::should_inject_restore_failure(k, AOTCustomSystemLoaderLinker::FAIL_ADDCLASS_AFTER)) {
+      THROW_OOP(Universe::out_of_memory_error_java_heap());
+    }
+#endif
   }
-
   // Add to class hierarchy, and do possible deoptimizations.
   k->add_to_hierarchy(THREAD);
 
@@ -1571,7 +1641,6 @@ InstanceKlass* SystemDictionary::find_or_define_instance_class(Symbol* class_nam
     assert(defined_k != nullptr, "Should have a klass if there's no exception");
     k->class_loader_data()->add_to_deallocate_list(k);
   } else if (HAS_PENDING_EXCEPTION && find_instance_klass(THREAD, class_name, class_loader) != k) {
-    // A JVMTI ClassLoad callback can leave an exception after the class entered the dictionary: k stays defined.
     // Remove this InstanceKlass from the LoaderConstraintTable if added.
     LoaderConstraintTable::remove_failed_loaded_klass(k, class_loader_data(class_loader));
     assert(defined_k == nullptr, "Should not have a klass if there's an exception");

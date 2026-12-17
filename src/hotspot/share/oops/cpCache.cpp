@@ -23,6 +23,7 @@
  */
 
 #include "cds/aotConstantPoolResolver.hpp"
+#include "cds/aotCustomSystemLoaderLinker.hpp"
 #include "cds/archiveBuilder.hpp"
 #include "cds/cdsConfig.hpp"
 #include "cds/heapShared.hpp"
@@ -538,9 +539,10 @@ void ConstantPoolCache::remove_resolved_indy_entries_if_non_deterministic() {
 
 bool ConstantPoolCache::can_archive_resolved_method(ConstantPool* src_cp, ResolvedMethodEntry* method_entry) {
   InstanceKlass* pool_holder = constant_pool()->pool_holder();
-  if (pool_holder->defined_by_other_loaders()) {
-    // Archiving resolved cp entries for classes from non-builtin loaders
-    // is not yet supported.
+  if (pool_holder->defined_by_other_loaders() &&
+      !AOTCustomSystemLoaderLinker::allows_member_entries(src_cp->pool_holder())) {
+    // Archiving resolved cp entries for classes from non-builtin loaders is supported only
+    // for the AOT-linked classes of the custom system loader.
     return false;
   }
 
@@ -560,7 +562,7 @@ bool ConstantPoolCache::can_archive_resolved_method(ConstantPool* src_cp, Resolv
       return false; // FIXME: corresponding stub is generated on demand during method resolution (see LinkResolver::resolve_static_call).
     }
     if (method_entry->is_resolved(Bytecodes::_invokehandle)) {
-      if (!CDSConfig::is_dumping_method_handles()) {
+      if (pool_holder->defined_by_other_loaders() || !CDSConfig::is_dumping_method_handles()) {
         return false;
       }
 
