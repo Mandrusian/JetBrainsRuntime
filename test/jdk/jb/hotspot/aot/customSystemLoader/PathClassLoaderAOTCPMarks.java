@@ -24,10 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: every class of the lazy SYSTEM set must carry the CP-restricted mark in the cache; the marks are
- *          checked (one flag per class, each marked) before the names are pinned. A cache whose marks are missing for all
- *          classes or for one class (test-only injection at the assembly, which changes only the marks) is declined:
- *          AOTMode=auto runs without the set (ordinary loading), AOTMode=on exits with the reason.
+ * @summary Require the current CP policy mark on every class before binding the SYSTEM set.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless

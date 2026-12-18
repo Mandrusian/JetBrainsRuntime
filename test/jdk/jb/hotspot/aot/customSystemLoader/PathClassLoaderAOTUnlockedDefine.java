@@ -24,12 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: a definition from bytes of a name of the lazy SYSTEM set without its class-loading lock
- *          (MethodHandles.Lookup.defineClass, JNI DefineClass, ClassLoader.defineClass), compared with
- *          -XX:AOTMode=off: the name is defined from the bytes, the archived class is withdrawn (also from PENDING,
- *          a restored class leaves the class loader data), a subtype of the set requested later is withdrawn and
- *          extends the defined class. A request of the name from a ClassFileLoadHook of that definition installs the
- *          archived class, and the definition reports the ordinary duplicate, as the nested load does without the cache.
+ * @summary Withdraw SYSTEM classes for direct definitions without a class-loading lock.
  * @requires vm.jvmti
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
@@ -102,25 +97,8 @@ public class PathClassLoaderAOTUnlockedDefine {
                      .shouldMatch("UNLOCKED " + api + " class class poc.lazy.Base shared=false alive=1 state=0x400")
                      .shouldMatch(after + "alive=1 state=0x400");
                 } else {
-                    o.shouldNotContain("Withdrawn AOT-linked class");
+                    if (aot) o.shouldContain("Withdrawn AOT-linked class poc.lazy.Base");
                 }
-            }
-        }
-
-        for (List<String> mode : List.of(off, lazy)) {
-            boolean aot = mode == lazy;
-            System.out.println("CASE (" + mode.get(0) + "): Base PENDING (its first install failed in addClass, restored)");
-            List<String> options = new ArrayList<>(mode);
-            options.add("-Djdk.test.aot.injectRestoreFailure=poc.lazy.Base:addclass");
-            OutputAnalyzer o = app(options, "pendingdefine", "classloader")
-                .shouldContain("FIRST java.lang.StackOverflowError")
-                .shouldContain("UNLOCKED classloader class class poc.lazy.Base shared=false")
-                .shouldContain(after).shouldContain("use=sub:base");
-            if (aot) {
-                o.shouldMatch("PENDING alive=1 state=0x3[0-9a-f]{2} cldList=true mirror=true")
-                 .shouldContain(WITHDRAWN_BASE + " (restored by an earlier attempt: removed from the class loader data)")
-                 .shouldContain(WITHDRAWN_SUB)
-                 .shouldMatch("UNLOCKED_GC alive=1 state=0x4[0-9a-f]{2} cldList=false mirror=false loaded=false dictionary=false");
             }
         }
 
@@ -129,13 +107,13 @@ public class PathClassLoaderAOTUnlockedDefine {
                            + "then fails, no class is defined for the name (without the cache the definition could succeed)");
         List<String> failing = new ArrayList<>(lazy);
         failing.addAll(List.of("-Djdk.test.aot.restorePause=poc.lazy.Base:after-claim",
-                               "-Djdk.test.aot.injectRestoreFailure=poc.lazy.Base:mirror"));
+                               "-Djdk.test.aot.injectFailureBeforeDefine=poc.lazy.Base"));
         app(failing, "bytesfail", "classloader")
             .shouldMatch("BYTESFAIL define=java.lang.LinkageError: .*duplicate class definition for poc.lazy.Base\\. "
                          + "\\(the name belongs to an AOT-linked class of the custom system class loader\\) "
-                         + "install=java.lang.OutOfMemoryError: .* alive=[0-9]+ state=0x3")
+                         + "install=java.lang.OutOfMemoryError: .* alive=[0-9]+ state=0x4")
             // the refused parsed class is counted until its deallocation
-            .shouldMatch("BYTESFAIL after shared=true alive=[12] state=0x201");
+            .shouldMatch("BYTESFAIL after shared=false alive=[12] state=0x400");
 
         for (List<String> mode : List.of(off, lazy)) {
             boolean aot = mode == lazy;
@@ -145,12 +123,12 @@ public class PathClassLoaderAOTUnlockedDefine {
                 .shouldContain("REENTER class")
                 .shouldMatch("UNLOCKED lookup java.lang.LinkageError: loader .* attempted duplicate class definition for poc.lazy.Base\\. "
                              + "\\(poc.lazy.Base is in unnamed module")
-                .shouldContain("UNLOCKED_AFTER same=false baseShared=" + aot + " superOk=true subShared=" + aot);
+                .shouldContain("UNLOCKED_AFTER same=false baseShared=false superOk=true subShared=false");
             long hooks = o.getStdout().lines().filter(l -> l.startsWith("CFLH poc/lazy/Base ")).count();
             if (hooks != 2) {
                 throw new RuntimeException("expected 2 hooks of Base (the definition and the nested load), got " + hooks);
             }
-            o.shouldNotContain("Withdrawn AOT-linked class");
+            if (aot) o.shouldContain("Withdrawn AOT-linked class poc.lazy.Base");
         }
     }
 

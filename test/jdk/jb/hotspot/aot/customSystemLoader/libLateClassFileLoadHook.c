@@ -61,10 +61,8 @@ static int read_replacement(const char* spec) {
 
 // "reenter": in the hook for reenter_name (default poc/lazy/Leaf), the same thread requests that class from the same
 // loader (Class.forName(name, false, loader)) and reports the outcome.
-// "reentergate:<internal name>": the same, then the hook waits until poc.lazy.LazyApp.hookGate is set.
 // "gatefirst:<internal name>": the hook waits until poc.lazy.LazyApp.hookGate is set, then requests the class.
 static char reenter_name[256] = "poc/lazy/Leaf";
-static int gate_after;
 static int gate_first;    // "gatefirst:"
 // "throw:<internal name>": the first hook of that class leaves a pending IllegalStateException (JNI ThrowNew).
 // "reenterthrow:<internal name>": as "reenter", then the outer hook leaves the exception pending.
@@ -126,20 +124,6 @@ static void request_class(JNIEnv* jni, jobject loader, const char* tag) {
   fflush(stdout);
 }
 
-// Startup "vminit-reenterbp:<internal name>": as "reenter" (the hook enabled in VMInit); while the request from inside
-// the hook defines the class, a breakpoint at ClassLoader.addClass (in the define, before the dictionary insert)
-// requests the class once more on the same thread. The breakpoint capability is added at OnLoad.
-static int reenter_bp;
-static volatile int in_reentry;
-static int bp_requested;
-static jobject bp_loader;
-
-static void JNICALL breakpoint(jvmtiEnv* env, JNIEnv* jni, jthread thread, jmethodID method, jlocation location) {
-  if (!in_reentry || bp_requested) return;
-  bp_requested = 1;
-  request_class(jni, bp_loader, "BPREQ");
-}
-
 static void JNICALL hook(jvmtiEnv* env, JNIEnv* jni, jclass redefined, jobject loader, const char* name, jobject pd,
                          jint len, const unsigned char* data, jint* new_len, unsigned char** new_data) {
   if (name == NULL || strncmp(name, "poc/lazy/", 9) != 0) return;
@@ -152,16 +136,8 @@ static void JNICALL hook(jvmtiEnv* env, JNIEnv* jni, jclass redefined, jobject l
     if (gate_first) {
       wait_for_gate(jni, loader);
     }
-    if (reenter_bp) {
-      bp_loader = (*jni)->NewGlobalRef(jni, loader);
-      in_reentry = 1;
-    }
     request_class(jni, loader, "REENTER");
-    in_reentry = 0;
     printf("REENTER returned to the outer hook\n"); fflush(stdout);
-    if (gate_after) {
-      wait_for_gate(jni, loader);
-    }
     if (throw_after_reenter) {
       throw_from_hook(jni, name);
       return;
@@ -192,11 +168,10 @@ static void JNICALL hook(jvmtiEnv* env, JNIEnv* jni, jclass redefined, jobject l
 JNIEXPORT jint JNICALL Agent_OnAttach(JavaVM* vm, char* options, void* reserved) {
   modify = options != NULL && strcmp(options, "modify") == 0;
   reenter = options != NULL && strcmp(options, "reenter") == 0;
-  if (options != NULL && (strncmp(options, "reentergate:", 12) == 0 || strncmp(options, "gatefirst:", 10) == 0)) {
-    gate_first = options[0] == 'g';
-    gate_after = !gate_first;
+  if (options != NULL && strncmp(options, "gatefirst:", 10) == 0) {
+    gate_first = 1;
     reenter = 1;
-    snprintf(reenter_name, sizeof(reenter_name), "%s", strchr(options, ':') + 1);
+    snprintf(reenter_name, sizeof(reenter_name), "%s", options + 10);
   }
   slow = options != NULL && strcmp(options, "slow") == 0;
   if (options != NULL && strncmp(options, "replace:", 8) == 0 && !read_replacement(options + 8)) return JNI_ERR;
@@ -231,13 +206,6 @@ JNIEXPORT jint JNICALL Agent_OnAttach(JavaVM* vm, char* options, void* reserved)
 // binding of the custom system loader in initPhase3; the start phase cannot enable events, the error is reported) or
 // in the VMInit callback (vminit-*: after the binding).
 static void JNICALL vm_init(jvmtiEnv* env, JNIEnv* jni, jthread thread) {
-  if (reenter_bp) {
-    jclass loader_class = (*jni)->FindClass(jni, "java/lang/ClassLoader");
-    jmethodID add_class = (*jni)->GetMethodID(jni, loader_class, "addClass", "(Ljava/lang/Class;)V");
-    jvmtiError bp = (*env)->SetBreakpoint(env, add_class, 0);
-    (*env)->SetEventNotificationMode(env, JVMTI_ENABLE, JVMTI_EVENT_BREAKPOINT, NULL);
-    printf("AGENT_BREAKPOINT ClassLoader.addClass %d\n", (int)bp); fflush(stdout);
-  }
   jvmtiError err = (*env)->SetEventNotificationMode(env, JVMTI_ENABLE, JVMTI_EVENT_CLASS_FILE_LOAD_HOOK, NULL);
   printf("AGENT_HOOK_ENABLED vminit %d\n", (int)err); fflush(stdout);
 }
@@ -251,19 +219,12 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
   int at_vminit = options != NULL && strncmp(options, "vminit-", 7) == 0;
   int at_vmstart = options != NULL && strncmp(options, "vmstart-", 8) == 0;
   modify = options != NULL && strstr(options, "-modify") != NULL;
-  if (options != NULL && strncmp(options, "vminit-reenterbp:", 17) == 0) {
-    reenter = 1;
-    reenter_bp = 1;
-    snprintf(reenter_name, sizeof(reenter_name), "%s", options + 17);
-  }
   if ((*vm)->GetEnv(vm, (void**)&jvmti, JVMTI_VERSION_1_2) != JNI_OK) return JNI_ERR;
   jvmtiCapabilities caps; memset(&caps, 0, sizeof(caps));
   caps.can_generate_all_class_hook_events = 1;
-  caps.can_generate_breakpoint_events = reenter_bp;
   if ((*jvmti)->AddCapabilities(jvmti, &caps) != JVMTI_ERROR_NONE) return JNI_ERR;
   jvmtiEventCallbacks cb; memset(&cb, 0, sizeof(cb));
   cb.ClassFileLoadHook = hook;
-  cb.Breakpoint = breakpoint;
   cb.VMInit = vm_init;
   cb.VMStart = vm_start;
   (*jvmti)->SetEventCallbacks(jvmti, &cb, sizeof(cb));

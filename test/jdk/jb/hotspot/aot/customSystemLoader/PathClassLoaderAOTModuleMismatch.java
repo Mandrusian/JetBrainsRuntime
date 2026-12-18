@@ -24,11 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: --add-opens differ between the training and the assembly of a cache with the SYSTEM set. The
- *          assembly disables the optimized module handling and links no AOT classes; it must complete (it used to
- *          crash in the CP cleanup of the custom classes) and the cache it creates must work. The klass entries kept
- *          for unregistered classes outside the set are those of the upstream policy (holder and supertypes), the
- *          entries of builtin classes are not affected, and a matching assembly keeps the entries of the set.
+ * @summary A mismatch in --add-opens disables SYSTEM linking and still produces a usable cache.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless

@@ -24,8 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: the archive records the loader roles of its AOT-linked classes in a fixed-width
- *          mask; unknown role bits and another archive version reject the cache for that reason
+ * @summary Reject an AOT cache whose loader-role mask disagrees with its archived class sets.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless

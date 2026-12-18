@@ -24,8 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: publication defines one Package per package of the AOT-linked set of the
- *          PathClassLoader system loader, with the same Package objects and properties as ordinary loading
+ * @summary Define packages for the SYSTEM set before installing any of its classes.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless

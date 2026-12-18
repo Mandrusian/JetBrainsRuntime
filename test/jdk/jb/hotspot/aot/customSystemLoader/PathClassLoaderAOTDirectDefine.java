@@ -24,12 +24,10 @@
 
 /*
  * @test
- * @summary JBR-10798: a definition from bytes of a name of the lazy SYSTEM set under its class-loading lock, with a
- *          ClassFileLoadHook agent. With the class file of the archived class it is the install of that class: one
- *          hook, the defined class is the result (archived, or from the bytes the hook replaced), as an ordinary
- *          definition gives. Malformed bytes: ClassFormatError first, nothing installed. Other bytes: one hook, the
- *          class is defined from them and the archived class withdrawn (with its subtypes). Under a JFR
- *          recording a class defined from replaced bytes is reported (jdk.ClassDefine). Compared with -XX:AOTMode=off.
+ * @summary A direct definition under the name lock withdraws the archived class even when the bytes match.
+ *          The ordinary parser posts ClassFileLoadHook once. Malformed bytes fail before withdrawal.
+ *          A successful definition also makes archived subtypes fall back to ordinary loading.
+ *          JFR reports the definition from transformed bytes.
  * @requires vm.jvmti
  * @requires vm.hasJFR
  * @requires vm.cds.supports.aot.class.linking
@@ -96,16 +94,17 @@ public class PathClassLoaderAOTDirectDefine {
             boolean aot = mode == lazy;
             String m = mode.get(0);
             System.out.println("CASE (" + m + "): the class file of Base, observing agent");
-            OutputAnalyzer o = app(mode, "observe", "same").shouldContain("DIRECTHOOK class class poc.lazy.Base shared=" + aot);
+            OutputAnalyzer o = app(mode, "observe", "same").shouldContain("DIRECTHOOK class class poc.lazy.Base shared=false")
+                                                           .shouldContain("SUBAFTER superOk=true shared=false");
             hooks(o, baseBytes, 1);
             if (aot) {
-                o.shouldContain("alive=1 state=0x201");
+                o.shouldContain("alive=1 state=0x400");
             }
             System.out.println("CASE (" + m + "): the class file of Base, transforming agent");
             o = app(mode, "modify", "same").shouldContain("DIRECTHOOK class class poc.lazy.Base shared=false");
             hooks(o, baseBytes, 1);
             if (aot) {
-                o.shouldContain("Withdrawn AOT-linked class poc.lazy.Base of the custom system class loader: replaced by a ClassFileLoadHook")
+                o.shouldContain("Withdrawn AOT-linked class poc.lazy.Base of the custom system class loader: defined from bytes under the class-loading lock of its name")
                  .shouldContain("state=0x4");
             }
             System.out.println("CASE (" + m + "): malformed bytes: ClassFormatError first");
@@ -113,8 +112,7 @@ public class PathClassLoaderAOTDirectDefine {
             hooks(o, 16, 1);
             if (aot) {
                 o.shouldContain("alive=0 state=0x0")                                // nothing installed or withdrawn
-                 .shouldNotContain("Withdrawn AOT-linked class poc.lazy.Base")
-                 .shouldContain("BASEAFTER shared=true alive=1 state=0x201");       // the next load installs it
+                 .shouldContain("BASEAFTER shared=false alive=1 state=0x400"); // the hook is still enabled
                 hooks(o, baseBytes, 1);
             } else {
                 o.shouldContain("BASEAFTER shared=false");
@@ -127,8 +125,8 @@ public class PathClassLoaderAOTDirectDefine {
             hooks(o, baseBytes, 0);                                                 // no install of the archived class
             if (aot) {
                 o.shouldContain("Withdrawn AOT-linked class poc.lazy.Base of the custom system class loader: defined from "
-                                + "other bytes under the class-loading lock of its name")
-                 .shouldContain("Withdrawn AOT-linked class poc.lazy.Sub of the custom system class loader: a supertype was withdrawn")
+                                + "bytes under the class-loading lock of its name")
+                 .shouldContain("Withdrawn AOT-linked class poc.lazy.Sub of the custom system class loader: ClassFileLoadHook is enabled")
                  .shouldMatch("DIRECTHOOK class class poc.lazy.Base shared=false alive=1 state=0x4[0-9a-f]{2}\\b");
             }
         }

@@ -167,11 +167,11 @@ public class WhiteBox {
   // AOT-linked classes of the custom system loader, lazy installation: 0 = is the install paused (1/0),
   // 1 = release the pause, 2 = number of threads waiting for a claimed class.
   public native int aotCustomLoaderRestoreControl(int op);
-  // Restore state (0 ARCHIVED, 1 CLAIMED, 2 READY, 3 PENDING, 4 WITHDRAWN) << 8
+  // Restore state (0 ARCHIVED, 1 CLAIMED, 2 READY, 4 WITHDRAWN) << 8
   // | init_state (0 allocated, 1 loaded, ...); -1 if not pinned. Does not install the class.
   public native int aotCustomLoaderClassState(String name);
   // Where the archived class of a pinned name is visible (test support): 1 on the CLD list, 2 mirror, 4 loaded,
-  // 8 in the bound loader's dictionary, 16 in its superclass's subclass list; progress << 8.
+  // 8 in the bound loader's dictionary, 16 in its superclass's subclass list.
   public native int aotCustomLoaderClassInfo(String name);
   // Old or obsolete methods (after a class redefinition) in the archived class of a pinned name: 1 vtable, 2 itable,
   // 4 CP cache, 8 the vtable of one of its array classes.

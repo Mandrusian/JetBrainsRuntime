@@ -112,7 +112,6 @@ class ConstantPoolCache;
 class Dictionary;
 class DumpTimeClassInfo;
 class DumpTimeSharedClassTable;
-struct JvmtiCachedClassFileData;
 class RunTimeClassInfo;
 class RunTimeSharedDictionary;
 
@@ -208,12 +207,8 @@ public:
                                                TRAPS);
   static bool claim_aot_linked_custom_class(InstanceKlass* ik, Handle class_loader, Thread* current);
   static InstanceKlass* restore_aot_linked_custom_class(InstanceKlass* ik, Handle class_loader,
-                                                        Handle protection_domain, bool resume, TRAPS);
+                                                        Handle protection_domain, TRAPS);
   static InstanceKlass* define_aot_linked_custom_class(InstanceKlass* ik, Handle class_loader, TRAPS);
-  static InstanceKlass* define_custom_class_from_hook(Symbol* class_name, Handle class_loader,
-                                                      Handle protection_domain, const char* source,
-                                                      unsigned char* ptr, unsigned char* end_ptr,
-                                                      JvmtiCachedClassFileData* cached_class_file, TRAPS);
 
   static void allocate_shared_data_arrays(int size, TRAPS);
 

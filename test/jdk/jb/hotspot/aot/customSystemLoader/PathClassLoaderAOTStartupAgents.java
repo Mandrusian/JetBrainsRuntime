@@ -24,14 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: JVMTI agents loaded at startup with the lazy SYSTEM set, by capability. A ClassFileLoadHook
- *          enabled at OnLoad (in use when the cache is mapped): the upstream refusal of the AOT cache (on: exit;
- *          auto: ordinary loading). The hook enabled in VMInit (after the binding): the set is used, its classes are
- *          hooked when installed, observed or transformed. Redefine/retransform capabilities: the set is used, a
- *          redefinition before an install is seen. JDWP with a real breakpoint in a class of the set, then continued.
- *          -XX:+AllowEnhancedClassRedefinition: the lazy installation is declined (on: exit; auto: ordinary loading).
- *          A ClassLoad callback that requests a subtype of the class being installed gets the subtype.
- *          The application behaves as with -XX:AOTMode=off in every case.
+ * @summary Check how startup JVMTI agents affect AOT classes of the custom system loader.
  * @requires vm.jvmti
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
@@ -82,6 +75,8 @@ public class PathClassLoaderAOTStartupAgents {
     static String classPath;
     static String cache;
     static final String APP = "AGENT_APP sub=sub:base sub2=iface";
+    static final String CFLH_WITHDRAWAL_WARNING =
+        "Loading classes of the AOT-linked custom system loader set from bytes while ClassFileLoadHook is enabled";
 
     public static void main(String[] args) throws Exception {
         String jar = System.getProperty("pathclassloader.jar");
@@ -139,18 +134,19 @@ public class PathClassLoaderAOTStartupAgents {
                 .shouldContain("Bound 10 AOT-linked class(es) in the custom system class loader");
 
             agent = "-agentpath:" + hookAgent + "=vminit-" + hook;
-            System.out.println("CASE: ClassFileLoadHook enabled in VMInit (" + hook + "): the set is used, its classes hooked");
-            app(off, agent, "agentapp").shouldHaveExitValue(0).shouldContain(APP).shouldContain("CFLH poc/lazy/Sub");
+            System.out.println("CASE: ClassFileLoadHook enabled in VMInit (" + hook + "): classes requested after VMInit load through the hook");
+            app(off, agent, "agentapp").shouldHaveExitValue(0).shouldContain(APP).shouldContain("CFLH poc/lazy/Sub")
+                .shouldNotContain(CFLH_WITHDRAWAL_WARNING);
             OutputAnalyzer o = app(on, agent, "agentapp").shouldHaveExitValue(0)
                 .shouldContain("Bound 10 AOT-linked class(es) in the custom system class loader")
                 .shouldContain("AGENT_HOOK_ENABLED vminit 0")
                 .shouldContain("CFLH poc/lazy/Sub")
                 .shouldContain(APP);
-            if (hook.equals("observe")) {
-                o.shouldContain(APP + " alive=1 state=0x2").shouldNotContain("Withdrawn AOT-linked class");
-            } else {
-                o.shouldContain(APP + " alive=1 state=0x4")
-                 .shouldContain("Withdrawn AOT-linked class poc.lazy.Base of the custom system class loader: replaced by a ClassFileLoadHook");
+            o.shouldContain(APP + " alive=1 state=0x4")
+             .shouldContain("Withdrawn AOT-linked class poc.lazy.Base of the custom system class loader: ClassFileLoadHook is enabled");
+            long warnings = o.getOutput().lines().filter(line -> line.contains(CFLH_WITHDRAWAL_WARNING)).count();
+            if (warnings != 1) {
+                throw new RuntimeException("Expected one ClassFileLoadHook withdrawal warning, got " + warnings);
             }
         }
 
@@ -166,6 +162,18 @@ public class PathClassLoaderAOTStartupAgents {
                  .shouldContain("CLASSLOADREQ Base alive=1 state=0x201 Sub2 alive=1 state=0x201");
             }
         }
+
+        System.out.println("CASE: an exception in ClassLoad leaves the class installed");
+        String throwingAgent = "-agentpath:" + classLoadLib + "=poc/lazy/Base:throw";
+        app(off, throwingAgent, "classloadthrow").shouldHaveExitValue(0)
+            .shouldContain("CLASSLOAD_THROW java.lang.IllegalStateException: ClassLoad callback failed")
+            .shouldContain("CLASSLOAD_RETAINED shared=false alive=1 state=0xffffffff")
+            .shouldContain("CLASSLOAD_AFTER_GC shared=false use=base");
+        app(on, throwingAgent, "classloadthrow").shouldHaveExitValue(0)
+            .shouldContain("Bound 10 AOT-linked class(es) in the custom system class loader")
+            .shouldContain("CLASSLOAD_THROW java.lang.IllegalStateException: ClassLoad callback failed")
+            .shouldContain("CLASSLOAD_RETAINED shared=true alive=1 state=0x201")
+            .shouldContain("CLASSLOAD_AFTER_GC shared=true use=base");
 
         System.out.println("CASE: an agent with redefine/retransform at startup: the set is used, a redefinition before "
                            + "an install is seen");

@@ -24,7 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: AOT-link classes defined by the IntelliJ PathClassLoader system loader
+ * @summary Check AOT binding of the IntelliJ PathClassLoader and its class path.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless

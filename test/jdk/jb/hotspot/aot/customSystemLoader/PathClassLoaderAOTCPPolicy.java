@@ -24,10 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: the CP policy of the SYSTEM set: an archived entry of a class names only the class, its supertypes
- *          or builtin classes. The entry of Holder to Other (a class of the set that is not a supertype) is not archived
- *          and resolves on use; the kept entries work; prelink applies. A cache without the marks of this policy is
- *          covered by PathClassLoaderAOTCPMarks.
+ * @summary Keep SYSTEM class CP entries only for the class itself, its supertypes, and eligible builtin classes.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless

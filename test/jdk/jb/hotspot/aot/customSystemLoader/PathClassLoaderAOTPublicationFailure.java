@@ -24,9 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: a failure of the binding of the SYSTEM set after its names are pinned (test-only injection in
- *          define_packages, after the first package) is fatal in AOTMode=auto and on: no fallback to ordinary loading.
- *          A failure of a lazy install after the binding is covered by PathClassLoaderAOTLazy.
+ * @summary Exit if SYSTEM binding fails after reserving the archived class names.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless

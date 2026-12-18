@@ -141,11 +141,11 @@
           "installed on request. Requires AOTAllowCustomSystemClassLoader") \
                                                                             \
   product(bool, AOTPrelinkCustomSystemLoaderClasses, true, EXPERIMENTAL,    \
-          "With AOTLinkCustomSystemLoaderClasses: keep the linking result " \
-          "of the custom system loader classes (verification and loader "   \
-          "constraints, vtables, field and method CP entries) in the AOT "  \
-          "cache. When false, class CP entries for the class itself and "   \
-          "its supertypes are kept")                                        \
+          "With AOTLinkCustomSystemLoaderClasses: cache vtables and itables " \
+          "of eligible classes and permit eligible builtin class, field, " \
+          "and method CP entries. Verification constraints are checked "   \
+          "when linking at run time. When false, class CP entries for the " \
+          "class itself and its supertypes are kept")                       \
                                                                             \
   product(bool, AOTCacheParallelRelocation, true, DIAGNOSTIC,               \
           "Use parallel relocation code to speed up startup.")              \

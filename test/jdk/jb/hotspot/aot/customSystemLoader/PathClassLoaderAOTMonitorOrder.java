@@ -24,14 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: the install of a class of the lazy SYSTEM set is claimed only under the class-loading lock of
- *          its name (ClassLoader.getClassLoadingLock), the order of every load of that name. Compared with
- *          -XX:AOTMode=off: (1) B installs Base as the supertype of Sub, its hook requests Base through loadClass,
- *          A requests Base through loadClass; (2) B asks UrlClassLoader.hasLoadedClass(Base), A's hook requests Base;
- *          neither deadlocks and both give the outcomes of ordinary loading. findLoadedClass without the lock does
- *          not install. A definition from bytes: under the lock with the archived class's own class file it is the
- *          install of that class; without the lock it defines the name from the bytes, as without the cache, and the
- *          archived class (and a subtype of the set) is withdrawn.
+ * @summary Acquire the class-loading lock before claiming an archive entry, including under JVMTI reentry.
  * @requires vm.jvmti
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
@@ -102,7 +95,7 @@ public class PathClassLoaderAOTMonitorOrder {
                 .shouldContain("HOOK_GATE opened")
                 .shouldContain("MONITORORDER A class class poc.lazy.Base")
                 .shouldMatch("MONITORORDER B " + DUPLICATE_BASE)                   // the ordinary reentry outcome
-                .shouldContain("MONITORORDER Base shared=" + aot);
+                .shouldContain("MONITORORDER Base shared=false");
             System.out.println("CASE (" + mode.get(0) + "): B asks hasLoadedClass(Base), A's hook requests Base");
             app(mode, "monitororder", agent, "has")
                 .shouldContain("MONITORORDER B class false")                       // nothing installed, no claim
@@ -126,7 +119,7 @@ public class PathClassLoaderAOTMonitorOrder {
                 direct.shouldContain("DIRECT unlocked class class poc.lazy.Base alive=1 state=0x400")
                       .shouldContain("Withdrawn AOT-linked class poc.lazy.Base of the custom system class loader: "
                                      + "defined from bytes without the class-loading lock of its name")
-                      .shouldContain("Withdrawn AOT-linked class poc.lazy.Sub of the custom system class loader: a supertype was withdrawn")
+                      .shouldContain("Withdrawn AOT-linked class poc.lazy.Sub of the custom system class loader: defined from bytes under the class-loading lock of its name")
                       .shouldMatch("DIRECT locked class class poc.lazy.Sub alive=1 state=0x4")
                       .shouldContain("DIRECT after base shared=false sub shared=false superOk=true unlockedSame=true lockedSame=true");
             } else {

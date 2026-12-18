@@ -24,14 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: linking a class of the SYSTEM set always checks its archived verification constraints,
- *          prelinked classes included, without any agent: the classes they name are loaded by the link through the
- *          loader (VUser loads VImpl, which is not a supertype of VUser); a compatible class links, an incompatible
- *          one gives VerifyError, again on a repeated request, and the class stays unlinked; compared with
- *          -XX:AOTMode=off. The rest of prelink (bytecode verification of the assembly, vtable/itable of the cache)
- *          stays in use. With a transforming agent attached after the start, before VUser is linked: a VImpl that is
- *          not a VBase gives VerifyError at VUser's link, one with only a changed method body runs the new body —
- *          lazy installation as ordinary loading.
+ * @summary Check archived verification constraints when a SYSTEM class is linked.
  * @requires vm.jvmti
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
@@ -154,8 +147,8 @@ public class PathClassLoaderAOTConstraintCheck {
             expectCount(body, "CFLH replaced poc/lazy/VImpl (" + Files.size(bodyVImpl) + " bytes)", 1);
             if (mode == LAZY) {
                 bad.shouldContain("check_verification_constraint: poc.lazy.VUser: poc.lazy.VImpl must be subclass of poc.lazy.VBase")
-                   .shouldContain("Withdrawn AOT-linked class poc.lazy.VImpl of the custom system class loader: replaced by a ClassFileLoadHook");
-                body.shouldContain("Withdrawn AOT-linked class poc.lazy.VImpl of the custom system class loader: replaced by a ClassFileLoadHook");
+                   .shouldContain("Withdrawn AOT-linked class poc.lazy.VImpl of the custom system class loader: ClassFileLoadHook is enabled");
+                body.shouldContain("Withdrawn AOT-linked class poc.lazy.VImpl of the custom system class loader: ClassFileLoadHook is enabled");
             }
         }
     }

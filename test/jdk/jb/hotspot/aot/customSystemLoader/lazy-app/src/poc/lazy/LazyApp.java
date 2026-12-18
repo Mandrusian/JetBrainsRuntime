@@ -201,8 +201,7 @@ public class LazyApp {
                                + WB.countAliveClasses("poc.lazy.Sub"));
         }
         case "injectwait" -> {
-            // The install of Base fails after its claim (injected); a second requester waits for it. The VM must
-            // exit: nobody may continue with the partially installed class.
+            // The install of Base fails after its claim. The other requests continue through ordinary loading.
             // The failing thread holds the class-loading lock of Base: forName(Base) and loadClass of a subclass (which
             // resolves Base through the loader) block on that lock.
             Req base = start(() -> findLoaded("poc.lazy.Base"));
@@ -221,10 +220,9 @@ public class LazyApp {
             awaitBlocked(subWaiter.thread);
             System.out.println("RELEASING");
             release();
-            result(base);
-            result(waiter);
-            result(subWaiter);
-            System.out.println("INJECTWAIT_NOT_EXPECTED");
+            System.out.println("CLAIM_FAILURE " + describe(result(base)));
+            System.out.println("CLAIM_RETRY " + describe(result(waiter)));
+            System.out.println("CLAIM_SUB " + describe(result(subWaiter)));
         }
         case "loadfirst" -> {
             // The other order: Shared is loaded by the system loader first, then the child loader's call adds the
@@ -322,24 +320,6 @@ public class LazyApp {
                 System.out.println("CFLH_USE " + use(c));
             }
         }
-        case "cflhpending" -> {
-            // The first install of Leaf fails in ClassLoader.addClass (test-only injection), before any agent; then an
-            // agent attaches (args[2], args[3]) and Leaf is requested again: the hook of that attempt.
-            System.out.println("FIRST " + describe(call(() -> Class.forName("poc.lazy.Leaf", false, SCL))));
-            System.out.println("PENDING " + loadState("poc.lazy.Leaf") + " " + info("poc.lazy.Leaf"));
-            attach(args[2], args[3]);
-            Object r = call(() -> Class.forName("poc.lazy.Leaf", false, SCL));
-            System.out.println("RETRY " + describe(r));
-            System.out.println("AFTER " + loadState("poc.lazy.Leaf") + " " + info("poc.lazy.Leaf"));
-            WB.fullGC();
-            System.out.println("AFTER_GC " + loadState("poc.lazy.Leaf") + " " + info("poc.lazy.Leaf"));
-            if (r instanceof Class<?> c) {
-                System.out.println("USE " + use(c) + " same=" + (c == call(() -> Class.forName("poc.lazy.Leaf", false, SCL))));
-            } else {
-                System.out.println("RETRY2 " + describe(call(() -> Class.forName("poc.lazy.Leaf", false, SCL))));
-                System.out.println("AFTER2 " + loadState("poc.lazy.Leaf") + " " + info("poc.lazy.Leaf"));
-            }
-        }
         case "cflhfail" -> {
             // An agent attached after the start transforms Leaf into bytes whose define fails (invalid class file,
             // missing supertype, or an injected failure in ClassLoader.addClass); then Leaf is requested twice.
@@ -358,76 +338,33 @@ public class LazyApp {
             // A slow hook (agent "slow") for Leaf: a second requester arrives while the first one is in the hook.
             attach(args[2], "slow");
             Req first = start(() -> Class.forName("poc.lazy.Leaf", false, SCL));
-            waitFor(() -> WB.aotCustomLoaderClassState("poc.lazy.Leaf") >> 8 == 1, "the first request in the hook (claimed)");
-            Req second = start(() -> findLoaded("poc.lazy.Leaf"));   // blocks on the lock of Leaf (held by the first)
+            waitFor(() -> WB.aotCustomLoaderClassState("poc.lazy.Leaf") >> 8 == 4, "the first request in the hook (withdrawn)");
+            Req second = start(() -> Class.forName("poc.lazy.Leaf", false, SCL));
             awaitBlocked(second.thread);
             Object a = result(first), b = result(second);
             System.out.println("CONCURRENT " + describe(a) + " / " + describe(b) + " same=" + (a == b)
                                + " " + loadState("poc.lazy.Leaf"));
         }
-        case "oom" -> {
-            // Requests of a class of the set with the Java heap exhausted: on OutOfMemoryError a little memory is
-            // released and the request repeated, until it succeeds (a sweep of the remaining heap).
-            Callable<Object> request = () -> Class.forName("poc.lazy.Leaf", false, SCL);
-            // resolve what the handlers and the summary need before the heap is exhausted
-            System.out.println("OOM_WARMUP " + new OutOfMemoryError().getClass().getName() + " " + describe("x"));
-            java.util.ArrayList<Object> hog = new java.util.ArrayList<>(1 << 20);
-            int ooms = 0;
-            Object r = null;
+        case "deepforname", "deepforname-retry" -> {
+            // Vary the stack left for Class.forName. The lazy case retries only after unwinding the stack.
+            pad = args.length > 1 ? Integer.parseInt(args[1]) : 0;
+            boolean retryNearLimit = mode.equals("deepforname");
+            Object r;
             try {
-                while (true) hog.add(new long[1 << 14]);
-            } catch (OutOfMemoryError e) {
-            }
-            try {
-                while (true) hog.add(new long[1]);
-            } catch (OutOfMemoryError e) {
-            }
-            for (int i = 0; i < 1_000_000; i++) {
-                try {
-                    r = request.call();
-                    break;
-                } catch (OutOfMemoryError e) {
-                    ooms++;
-                    for (int k = 0; k < 4 && !hog.isEmpty(); k++) {
-                        hog.remove(hog.size() - 1);
-                    }
+                r = deepForName(0, retryNearLimit);
+            } catch (StackOverflowError e) {
+                if (retryNearLimit) {
+                    throw e;
                 }
+                // Withdrawal can send the next request through first-time initialization of loader code.
+                // Let the exhausted frames unwind before exercising the byte-loading fallback.
+                soes++;
+                r = Class.forName("poc.lazy.Leaf", false, SCL);
             }
-            hog = null;
-            System.out.println("OOM_REQUEST " + describe(r) + " ooms=" + (ooms > 0 ? "some" : "none"));
-            System.out.println("OOM_RETRY " + describe(call(request)));
-        }
-        case "chmdeep" -> {
-            // The library pattern alone, no class loading: near the end of the stack, computeIfAbsent of a new key
-            // whose mapping function allocates (as ClassLoadingLocks.getOrCreateLock), repeated one frame higher on
-            // StackOverflowError. args[1]: extra frames (pad).
-            pad = args.length > 1 ? Integer.parseInt(args[1]) : 0;
-            Object r = call(() -> deepChm(0));
-            System.out.println("CHM_DEEP " + describe(r) + " soes=" + (soes > 0 ? "some" : "none"));
-        }
-        case "deepforname" -> {
-            // The original end-of-stack reproduction: the request through Class.forName (loadClass of the loader, its
-            // class-loading-lock map included), repeated one frame higher on StackOverflowError.
-            // args[1]: extra frames between the catch and the request (moves where the stack ends relative to the
-            // loader's code; the same sweep compares lazy installation and ordinary loading)
-            pad = args.length > 1 ? Integer.parseInt(args[1]) : 0;
-            if (System.getProperty("lazy.warmSetTabAt") != null) {
-                // diagnostic: ConcurrentHashMap.setTabAt compiled before the sweep (as after a warm start)
-                java.lang.reflect.Method m = java.util.concurrent.ConcurrentHashMap.class.getDeclaredMethod("setTabAt",
-                    Class.forName("[Ljava.util.concurrent.ConcurrentHashMap$Node;"), int.class,
-                    Class.forName("java.util.concurrent.ConcurrentHashMap$Node"));
-                WB.enqueueMethodForCompilation(m, 1);
-                waitFor(() -> WB.isMethodCompiled(m), "setTabAt compiled");
-                System.out.println("WARM setTabAt compiled");
-            }
-            Object r = deepForName(0);
             System.out.println("DEEP_FORNAME " + describe(r) + " soes=" + (soes > 0 ? "some" : "none"));
         }
         case "deepstack" -> {
-            // Requests of a class of the set near the end of the stack: on StackOverflowError the request is
-            // repeated one frame higher, until it succeeds (a sweep of the remaining stack). The request goes
-            // straight to findLoadedClass (the VM install), not through loadClass, whose class-loading-lock map
-            // (ConcurrentHashMap.computeIfAbsent) is not safe against a StackOverflowError in its critical section.
+            // Exercise the VM install through findLoadedClass. Retry one frame higher after a StackOverflowError.
             Object r = deep(0);
             System.out.println("DEEP_REQUEST " + describe(r) + " soes=" + (soes > 0 ? "some" : "none"));
         }
@@ -437,75 +374,6 @@ public class LazyApp {
             // a request (findLoadedClass would install it lazily).
             System.out.println("VDEPS ChildFirst alive=" + WB.countAliveClasses("poc.lazy.ChildFirst")
                                + " state=0x" + Integer.toHexString(WB.aotCustomLoaderClassState("poc.lazy.ChildFirst")));
-        }
-        case "retrybind" -> {
-            // The first request of poc.lazy.Shared fails in ClassLoader.addClass (test-only injection); before the
-            // next request the child loader defines its own Shared and adds a constraint with the system loader
-            // (Caller -> Api.take(Shared)). Compare with -XX:AOTMode=off.
-            System.out.println("FIRST " + describe(call(() -> Class.forName("poc.lazy.Shared", false, SCL))));
-            System.out.println("STATE_BETWEEN constraint=" + WB.aotCustomLoaderConstraintState("poc.lazy.Shared"));
-            ClassLoader loader = new ChildFirst(new URL[] {Path.of(args[1]).toUri().toURL()}, SCL);
-            System.out.println("CALLER " + describe(call(() -> Class.forName("poc.lazy.Caller", true, loader).getMethod("call").invoke(null))));
-            System.out.println("STATE_AFTER_CALLER constraint=" + WB.aotCustomLoaderConstraintState("poc.lazy.Shared"));
-            for (int i = 1; i <= 2; i++) {
-                System.out.println("RETRY" + i + " " + describe(call(() -> Class.forName("poc.lazy.Shared", false, SCL))));
-            }
-            System.out.println("CALLER_AGAIN " + describe(call(() -> Class.forName("poc.lazy.Caller", true, loader).getMethod("call").invoke(null))));
-            // the PENDING class after the conflict: where it is visible, then a full GC and another request
-            System.out.println("PENDING_INFO " + info("poc.lazy.Shared") + " " + classesEntries("poc.lazy.Shared"));
-            WB.fullGC();
-            System.out.println("RETRY3 " + describe(call(() -> Class.forName("poc.lazy.Shared", false, SCL))));
-            System.out.println("PENDING_INFO_AFTER_GC " + info("poc.lazy.Shared") + " " + classesEntries("poc.lazy.Shared"));
-        }
-        case "visibility" -> {
-            // The install of Shared is paused before its define (jdk.test.aot.restorePause=...:before-define);
-            // meanwhile the child's Caller adds a constraint with its own Shared; then the define runs.
-            ClassLoader loader = new ChildFirst(new URL[] {Path.of(args[1]).toUri().toURL()}, SCL);
-            Req shared = start(() -> findLoaded("poc.lazy.Shared"));
-            awaitPaused();
-            System.out.println("CALLER_DURING " + describe(call(() -> Class.forName("poc.lazy.Caller", true, loader).getMethod("call").invoke(null))));
-            release();
-            System.out.println("ATTEMPT " + describe(result(shared)));
-            System.out.println("STATE_AFTER_ATTEMPT constraint=" + WB.aotCustomLoaderConstraintState("poc.lazy.Shared")
-                               + " " + info("poc.lazy.Shared"));
-            System.out.println("CALLER_AFTER " + describe(call(() -> Class.forName("poc.lazy.Caller", true, loader).getMethod("call").invoke(null))));
-            System.out.println("RETRY " + describe(call(() -> Class.forName("poc.lazy.Shared", false, SCL))));
-        }
-        case "async" -> {
-            // A JVMTI agent (-agentpath, breakpoint in ClassLoader.addClass after the list append) stops the thread
-            // "async-target" with an asynchronous InternalError while poc.lazy.Leaf is added; then a second request.
-            Object[] first = new Object[1];
-            Thread t = new Thread(() -> first[0] = call(() -> Class.forName("poc.lazy.Leaf", false, SCL)), "async-target");
-            t.start();
-            t.join();
-            System.out.println("FIRST " + describe(first[0]) + " " + classesEntries("poc.lazy.Leaf"));
-            Object again = call(() -> Class.forName("poc.lazy.Leaf", false, SCL));
-            System.out.println("RETRY " + describe(again) + " " + classesEntries("poc.lazy.Leaf"));
-        }
-        case "addrepeat" -> {
-            // Requests of args[1] repeated while ClassLoader.addClass fails after the call (test-only injection with
-            // a count); then the references to classes of that name in ClassLoader.classes of the system loader.
-            String cls = args[1];
-            int failures = 0;
-            Object r = null;
-            for (int i = 0; i < 100; i++) {
-                r = call(() -> Class.forName(cls, false, SCL));
-                if (!(r instanceof Throwable)) {
-                    break;
-                }
-                failures++;
-            }
-            // ClassLoader's fields are hidden from core reflection; a private lookup (java.lang opened) reads it
-            java.util.List<?> classes = (java.util.List<?>) MethodHandles.privateLookupIn(ClassLoader.class, MethodHandles.lookup())
-                .findVarHandle(ClassLoader.class, "classes", java.util.ArrayList.class).get(SCL);
-            java.util.List<Object> named;
-            synchronized (classes) {
-                named = classes.stream().filter(o -> ((Class<?>) o).getName().equals(cls)).map(o -> (Object) o).toList();
-            }
-            long distinct = named.stream().map(System::identityHashCode).distinct().count();
-            Object result = r;
-            System.out.println("ADDREPEAT " + describe(r) + " failures=" + failures + " entries=" + named.size()
-                               + " distinct=" + distinct + " sameAsResult=" + named.stream().filter(c -> c == result).count());
         }
         case "vlink" -> {
             // Linking the prelinked VUser checks its verification constraint "VImpl must be subclass of VBase":
@@ -527,6 +395,8 @@ public class LazyApp {
             }
         }
         case "vagent" -> {
+            // Install VUser without linking it before enabling the hook. VImpl is still uninstalled.
+            findLoaded("poc.lazy.VUser");
             // Prepared for the late-JVMTI package: an agent attached after the start replaces VImpl by an
             // incompatible class (args[3]: its class file); then VUser is linked.
             String jcmd = Path.of(System.getProperty("java.home"), "bin", "jcmd").toString();
@@ -590,56 +460,15 @@ public class LazyApp {
                 System.out.println("SUB " + ((Base) newInstance("poc.lazy.Sub")).id());
                 System.out.println("OLD Sub " + oldMethods("poc.lazy.Sub"));
             }
-            case "duringobject" -> {
-                // Object retransformed while the install of Mid is paused in the restore of its array class
-                // [[Lpoc.lazy.Mid; (jdk.test.aot.restorePause=[[Lpoc.lazy.Mid;:in-restore)
-                Req mid = start(() -> Class.forName("poc.lazy.Mid", true, SCL));
-                awaitPaused();
-                System.out.println("RETRANSFORM Object " + retransform(Object.class));
-                release();
-                System.out.println("MID_REQUEST " + describe(result(mid)));
-                Object[][] array = (Object[][]) java.lang.reflect.Array.newInstance(Class.forName("poc.lazy.Mid", true, SCL), 1, 1);
-                System.out.println("ARRAY " + array.getClass().getName());
-                System.out.println("OLD Mid " + oldMethods("poc.lazy.Mid"));
-            }
-            case "pending" -> {
-                // the first install of Sub fails at its mirror (test-only injection): PENDING, on the CLD list without a
-                // mirror; Base is redefined between the attempts
-                System.out.println("BASE " + new Base().id());
-                System.out.println("FIRST " + describe(call(() -> Class.forName("poc.lazy.Sub", false, SCL))));
-                System.out.println("PENDING Sub " + info("poc.lazy.Sub"));
-                System.out.println("REDEFINE Base " + redefine(Base.class, readFile(dir + "/poc/lazy/Base.class")));
-                System.out.println("SUB " + ((Base) newInstance("poc.lazy.Sub")).id());
-                System.out.println("OLD Sub " + oldMethods("poc.lazy.Sub"));
-            }
             default -> throw new IllegalArgumentException(args[2]);
             }
-            // a later redefinition: on debug builds VM_RedefineClasses checks every class on the CLD lists for old or
-            // obsolete methods in vtables, itables and CP caches (CheckClass)
+            // The redefinition checks the classes still present on the CLD lists.
             System.out.println("REDEFINE_AGAIN Base " + redefine(Base.class, readFile(dir + "/poc/lazy/Base.class")));
         }
         case "agentapp" -> {
             // Run with a startup agent: the classes of the set in use, and where they come from.
             System.out.println("AGENT_APP sub=" + new Sub().id() + " sub2=" + new Sub2().tag() + " " + loadState("poc.lazy.Sub")
                                + " leaf=" + Class.forName("poc.lazy.Leaf", false, SCL).getName());
-        }
-        case "hookowner" -> {
-            // Agent args[2] with "reentergate:poc/lazy/Base" attached after the binding. A requests Base through
-            // loadClass (holds its class-loading lock): its hook requests Base again on the same thread, that attempt
-            // fails at the mirror (test-only injection) and leaves Base PENDING; the hook then waits for hookGate.
-            // B looks Base up under its lock: it blocks on the lock, it does not claim. C looks it up without the lock:
-            // not found, no claim, no wait. Then A's hook returns and A continues the install from the PENDING state.
-            attach(args[2], args[3]);
-            Req a = start(() -> Class.forName("poc.lazy.Base", false, SCL));
-            waitFor(() -> WB.aotCustomLoaderClassState("poc.lazy.Base") >> 8 == 3, "the failed attempt from A's hook (PENDING)");
-            Req b = start(() -> findLoaded("poc.lazy.Base"));
-            awaitBlocked(b.thread());
-            System.out.println("HOOKOWNER C " + describe(findLoadedUnlocked("poc.lazy.Base")) + " " + loadState("poc.lazy.Base")
-                               + " waiters=" + WB.aotCustomLoaderRestoreControl(2));
-            hookGate = true;
-            Object ra = result(a), rb = result(b);
-            System.out.println("HOOKOWNER A " + describe(ra) + " B " + describe(rb) + " same=" + (ra == rb)
-                               + " Base " + loadState("poc.lazy.Base"));
         }
         case "recordconstraint" -> {
             // Training: linking Recorder (it overrides Object.toString) records a loader constraint of Recorder; with
@@ -665,10 +494,6 @@ public class LazyApp {
                 done += "set".equals(result(r)) ? 1 : 0;
             }
             System.out.println("MUTATIONS " + done + " " + new Sub().id() + " " + new Recorder());
-        }
-        case "request" -> {
-            // One request of args[1] through loadClass (Class.forName), with its outcome and the install state.
-            System.out.println("REQUEST " + describe(call(() -> Class.forName(args[1], false, SCL))) + " " + loadState(args[1]));
         }
         case "monitororder" -> {
             // Agent args[2] with "gatefirst:poc/lazy/Base": the first hook of Base waits for hookGate, then requests
@@ -734,11 +559,11 @@ public class LazyApp {
                 System.out.println("BASEAFTER shared=" + WB.isSharedClass(base) + " " + loadState("poc.lazy.Base"));
             }
         }
-        case "unlockeddefine", "pendingdefine" -> {
+        case "unlockeddefine" -> {
             // Base is defined from its class file without its class-loading lock, before any other lookup, by args[2]:
             // "lookup" (MethodHandles.Lookup.defineClass in poc.lazy), "jni" (JNI DefineClass, args[3]: the
             // libJniDefineClass library) or "classloader" (ClassLoader.defineClass); then Sub, a subtype of the set,
-            // is requested. pendingdefine: a first request of Base fails before (test-only injection, see the test).
+            // is requested.
             // args[4], args[5] (optional): an agent library and its options, attached before the definition.
             String api = args[2];
             if (api.equals("jni")) {
@@ -746,10 +571,6 @@ public class LazyApp {
             }
             if (args.length > 5) {
                 attach(args[4], args[5]);
-            }
-            if (mode.equals("pendingdefine")) {
-                System.out.println("FIRST " + describe(call(() -> Class.forName("poc.lazy.Base", false, SCL))));
-                System.out.println("PENDING " + loadState("poc.lazy.Base") + " " + info("poc.lazy.Base"));
             }
             byte[] bytes = bytes("poc/lazy/Base.class");
             Object r = call(() -> defineUnlocked(api, "poc.lazy.Base", bytes));
@@ -816,15 +637,44 @@ public class LazyApp {
             Class.forName("poc.lazy.Base", false, SCL);
             System.out.println("CLASSLOADREQ Base " + loadState("poc.lazy.Base") + " Sub2 " + loadState("poc.lazy.Sub2"));
         }
+        case "classloadthrow" -> {
+            String name = "poc.lazy.Base";
+            try {
+                Class.forName(name, false, SCL);
+                throw new AssertionError("ClassLoad exception did not reach the caller");
+            } catch (IllegalStateException e) {
+                System.out.println("CLASSLOAD_THROW " + e);
+            }
+            if (!(findLoadedUnlocked(name) instanceof Class<?> defined) || defined.getClassLoader() != SCL) {
+                throw new AssertionError("ClassLoad failure removed the class from the dictionary");
+            }
+            System.out.println("CLASSLOAD_RETAINED shared=" + WB.isSharedClass(defined) + " " + loadState(name));
+            WB.fullGC();
+            Class<?> afterGC = Class.forName(name, false, SCL);
+            if (afterGC != defined) {
+                throw new AssertionError("The class changed after GC");
+            }
+            System.out.println("CLASSLOAD_AFTER_GC shared=" + WB.isSharedClass(afterGC) + " use=" + use(afterGC));
+        }
         case "jdwp" -> {
             // Run under a debugger (JDWP): it stops at a breakpoint in Sub.id() and continues.
             System.out.println("JDWP " + new Sub().id() + " " + loadState("poc.lazy.Sub"));
         }
+        case "asyncwithdraw" -> {
+            // The agent interrupts addClass after the append but before dictionary insertion.
+            Object[] first = new Object[1];
+            Thread t = new Thread(() -> first[0] = call(() -> Class.forName("poc.lazy.Leaf", false, SCL)), "async-target");
+            t.start();
+            t.join();
+            System.out.println("FIRST " + describe(first[0]));
+            WB.fullGC();
+            System.out.println("CLEANUP " + info("poc.lazy.Leaf"));
+            Class<?> leaf = Class.forName("poc.lazy.Leaf", false, SCL);
+            System.out.println("RETRY " + describe(leaf) + " shared=" + WB.isSharedClass(leaf));
+        }
         case "retry" -> {
-            // The install of args[1] fails at a test-only point (jdk.test.aot.injectRestoreFailure). args[2]: number
-            // of requesters waiting during the failing attempt (the first one paused after the binding, see
-            // jdk.test.aot.restorePause), args[3]: "gc" for a full GC between the attempts. Afterwards the class is
-            // READY, once on the CLD list (with its array classes), and usable.
+            // The first installation fails. Waiting requesters or the next request use the ordinary definition path.
+            // A GC between attempts also checks cleanup of the withdrawn class and its archived arrays.
             String cls = args[1];
             int waiters = Integer.parseInt(args[2]);
             if (waiters > 0) {
@@ -832,7 +682,7 @@ public class LazyApp {
                 reqs.add(start(() -> findLoaded(cls)));
                 awaitPaused();
                 for (int i = 0; i < waiters; i++) {
-                    reqs.add(start(i % 2 == 0 ? () -> Class.forName(cls, false, SCL) : () -> findLoaded(cls)));
+                    reqs.add(start(() -> Class.forName(cls, false, SCL)));
                 }
                 for (int i = 1; i <= waiters; i++) {
                     awaitBlocked(reqs.get(i).thread);                   // on the lock of the class
@@ -849,6 +699,7 @@ public class LazyApp {
             if (args[3].equals("gc")) {
                 WB.fullGC();
                 System.out.println("GC_BETWEEN done");
+                System.out.println("CLEANUP " + info(cls));
             }
             Object again = call(() -> Class.forName(cls, true, SCL));
             System.out.println("RETRY " + describe(again));
@@ -856,6 +707,7 @@ public class LazyApp {
                                + " alive=" + WB.countAliveClasses(cls) + "/" + WB.countAliveClasses("[L" + cls + ";")
                                + "/" + WB.countAliveClasses("[[L" + cls + ";"));
             if (again instanceof Class<?> c) {
+                System.out.println("RETRY_SHARED " + WB.isSharedClass(c));
                 Object o = c.getDeclaredConstructor().newInstance();
                 Object array = java.lang.reflect.Array.newInstance(c, 1, 1);
                 System.out.println("USE " + (o instanceof Base b ? b.id() : o.getClass().getName()) + " "
@@ -911,37 +763,21 @@ public class LazyApp {
     }
 
     static int pad;
-    // Set by the test, read by the ClassFileLoadHook agent ("reentergate:") before its hook returns.
+    // The monitor-order test releases the agent after the other request reaches the loading lock.
     static volatile boolean hookGate;
     static volatile boolean hookWaiting; // set by the agent when its hook starts waiting for hookGate
-    static final java.util.concurrent.ConcurrentHashMap<String, Object> CHM = new java.util.concurrent.ConcurrentHashMap<>();
-
-    static Object chmPadded(int n) {
-        return n == 0 ? CHM.computeIfAbsent("poc.lazy.Leaf", k -> new java.lang.ref.WeakReference<>(new Object())) : chmPadded(n - 1);
-    }
-
-    static Object deepChm(int depth) {
-        try {
-            return deepChm(depth + 1);
-        } catch (StackOverflowError e) {
-            try {
-                return chmPadded(pad);
-            } catch (StackOverflowError again) {
-                soes++;
-                throw again;
-            }
-        }
-    }
-
     static Object padded(int n) throws Exception {
         return n == 0 ? Class.forName("poc.lazy.Leaf", false, SCL) : padded(n - 1);
     }
 
-    static Object deepForName(int depth) throws Exception {
+    static Object deepForName(int depth, boolean retryNearLimit) throws Exception {
         try {
-            return deepForName(depth + 1);
+            return deepForName(depth + 1, retryNearLimit);
         } catch (StackOverflowError e) {
             try {
+                if (!retryNearLimit && soes != 0) {
+                    throw e;
+                }
                 return padded(pad);
             } catch (StackOverflowError again) {
                 soes++;
@@ -1012,23 +848,7 @@ public class LazyApp {
             return "info=none";
         }
         return "cldList=" + ((i & 1) != 0) + " mirror=" + ((i & 2) != 0) + " loaded=" + ((i & 4) != 0)
-               + " dictionary=" + ((i & 8) != 0) + " hierarchy=" + ((i & 16) != 0) + " progress=" + (i >> 8);
-    }
-
-    // References to classes named name in ClassLoader.classes of the system loader (core reflection hides the
-    // field; a private lookup reads it, java.lang opened).
-    static String classesEntries(String name) {
-        try {
-            java.util.List<?> classes = (java.util.List<?>) MethodHandles.privateLookupIn(ClassLoader.class, MethodHandles.lookup())
-                .findVarHandle(ClassLoader.class, "classes", java.util.ArrayList.class).get(SCL);
-            java.util.List<Object> named;
-            synchronized (classes) {
-                named = classes.stream().filter(o -> ((Class<?>) o).getName().equals(name)).map(o -> (Object) o).toList();
-            }
-            return "entries=" + named.size() + " distinct=" + named.stream().map(System::identityHashCode).distinct().count();
-        } catch (ReflectiveOperationException e) {
-            throw new RuntimeException(e);
-        }
+               + " dictionary=" + ((i & 8) != 0) + " hierarchy=" + ((i & 16) != 0);
     }
 
     // findLoadedClass under the class-loading lock of the name, as the loader's own lookups (loadClass,

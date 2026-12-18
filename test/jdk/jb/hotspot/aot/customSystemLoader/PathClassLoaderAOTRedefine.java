@@ -24,13 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: ordinary redefinition/retransformation (JVMTI, environment created after the start) of installed
- *          classes before their archived dependants of the SYSTEM set are installed. The dependants are on no CLD list
- *          then, so RedefineClasses does not adjust them; their restore does (CP cache, vtable, itable, default
- *          methods, MDO links, array vtables). Base.id() redefined before Sub: Sub's archived invokespecial entry runs
- *          the new body; Iface redefined before Sub2; java.lang.Object retransformed before Mid and its archived arrays;
- *          a redefinition at the safepoint while Sub is partially restored (on the CLD list, no mirror). Compared with
- *          -XX:AOTMode=off.
+ * @summary Refresh archived references when a class is redefined before a dependent SYSTEM class is installed.
  * @requires vm.jvmti
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
@@ -124,12 +118,10 @@ public class PathClassLoaderAOTRedefine {
         // Redefinitions at safepoints while an install is at different points (on the CLD list from the restore on):
         // in the restore before the mirror, restored before the define, in the dictionary before READY.
         String[][] points = {
-            {"in-restore", "Install of poc.lazy.Sub paused in the restore (on the class loader data list)",
-             "PAUSED Sub cldList=true mirror=false loaded=false dictionary=false hierarchy=false progress=2"},
             {"before-define", "Install of poc.lazy.Sub paused before the define",
-             "PAUSED Sub cldList=true mirror=true loaded=false dictionary=false hierarchy=false progress=3"},
+             "PAUSED Sub cldList=true mirror=true loaded=false dictionary=false hierarchy=false"},
             {"after-insert", "Install of poc.lazy.Sub paused after the dictionary insert",
-             "PAUSED Sub cldList=true mirror=true loaded=true dictionary=true hierarchy=true progress=4"},
+             "PAUSED Sub cldList=true mirror=true loaded=true dictionary=true hierarchy=true"},
         };
         for (String[] p : points) {
             System.out.println("CASE: Base redefined at the safepoint while the install of Sub is paused " + p[0]);
@@ -142,23 +134,6 @@ public class PathClassLoaderAOTRedefine {
                 .shouldContain("SUB sub:base2")
                 .shouldContain("OLD Sub 0x0");
         }
-        System.out.println("CASE: Object retransformed while Mid is paused in the restore of its array class [[Lpoc.lazy.Mid;");
-        List<String> duringObject = new ArrayList<>(lazy);
-        duringObject.add("-Djdk.test.aot.restorePause=[[Lpoc.lazy.Mid;:in-restore");
-        redef(duringObject, "duringobject")
-            .shouldContain("Install of [[Lpoc.lazy.Mid; paused in the restore (on the class loader data list)")
-            .shouldContain("RETRANSFORM Object 0")
-            .shouldContain("MID_REQUEST class class poc.lazy.Mid")
-            .shouldContain("OLD Mid 0x0");
-        System.out.println("CASE: Base redefined while Sub is PENDING (its first restore failed at the mirror: on the CLD "
-                           + "list, no mirror); the next request continues the restore");
-        List<String> pending = new ArrayList<>(lazy);
-        pending.add("-Djdk.test.aot.injectRestoreFailure=poc.lazy.Sub:mirror");
-        redef(pending, "pending")
-            .shouldContain("FIRST java.lang.OutOfMemoryError")
-            .shouldContain("PENDING Sub cldList=true mirror=false loaded=false dictionary=false hierarchy=false progress=2")
-            .shouldContain("SUB sub:base2")
-            .shouldContain("OLD Sub 0x0");
     }
 
     // Every run ends with another redefinition: VM_RedefineClasses then checks all classes on the CLD lists for old or

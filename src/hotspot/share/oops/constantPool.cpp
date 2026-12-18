@@ -396,11 +396,6 @@ void ConstantPool::restore_unshareable_info(TRAPS) {
   // Only create the new resolved references array if it hasn't been attempted before
   if (resolved_references() != nullptr) return;
 
-  if (AOTCustomSystemLoaderLinker::should_inject_restore_failure(pool_holder(),
-                                                                 AOTCustomSystemLoaderLinker::FAIL_REFS)) {
-    THROW_OOP(Universe::out_of_memory_error_java_heap());
-  }
-
   if (vmClasses::Object_klass_loaded()) {
     ClassLoaderData* loader_data = pool_holder()->class_loader_data();
 #if INCLUDE_CDS_JAVA_HEAP

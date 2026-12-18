@@ -24,9 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: once a class of the lazy SYSTEM set is installed, definitions of its name from bytes past
- *          findLoadedClass (consumeClassData, Lookup.defineClass) report a duplicate, as without the cache, and the
- *          archived class stays. Definitions before the install: PathClassLoaderAOTUnlockedDefine.
+ * @summary Reject duplicate definitions after an archived SYSTEM class is installed.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless

@@ -356,13 +356,11 @@ protected:
                                           const ClassFileStream *cfs,
                                           PackageEntry* pkg_entry,
                                           TRAPS);
-  // Restore a claimed SYSTEM class while the caller holds the loader lock.
-  // ClassFileLoadHook is handled by the linker.
+  // Restore a claimed SYSTEM class while the caller holds its class-loading lock.
   static InstanceKlass* restore_custom_set_class(InstanceKlass* ik,
                                                  Handle class_loader,
                                                  Handle protection_domain,
                                                  PackageEntry* pkg_entry,
-                                                 bool resume,
                                                  TRAPS);
   static Handle get_loader_lock_or_null(Handle class_loader);
   static InstanceKlass* find_or_define_instance_class(Symbol* class_name,

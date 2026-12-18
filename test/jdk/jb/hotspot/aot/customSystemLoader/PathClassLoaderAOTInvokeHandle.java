@@ -24,8 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: an invokehandle CP entry of a SYSTEM-set class, resolved in training, is not archived:
- *          its appendix lives in resolved_references, which are not archived for non-builtin loaders
+ * @summary Leave invokehandle entries unresolved for SYSTEM classes.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless

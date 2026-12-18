@@ -24,12 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: search entries of the custom system loader whose path has Cyrillic letters and a character
- *          outside the BMP. The descriptor keeps the names as recorded (modified UTF-8) and compares them in that form
- *          (registration, ClassPath.reset during training); the files are looked up and opened in the platform
- *          encoding (os::stat, canonical path, ZIP): the set is recorded, assembled and installed. Runs only where
- *          sun.jnu.encoding is UTF-8 (macOS; Linux with a UTF-8 locale); the supplementary character only on product
- *          builds (a debug VM asserts in PerfDataManager at startup for such a class path).
+ * @summary Use the platform encoding for class paths with non-ASCII and supplementary characters.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless

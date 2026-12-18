@@ -19,6 +19,9 @@
 
 package poc.link;
 
+import java.io.IOException;
+import java.io.StreamTokenizer;
+import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -63,7 +66,20 @@ public class Registry {
     }
 
     public String summary() {
+        checkTokenizerFields();
         return kinds() + " total=" + totalArea() + " largest=" + largest.area() + " last=" + lastAbstract.kind()
                + " numbers=" + numbers + " count=" + count;
+    }
+
+    private static void checkTokenizerFields() {
+        StreamTokenizer tokenizer = new StreamTokenizer(new StringReader("word"));
+        try {
+            tokenizer.nextToken();
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+        if (tokenizer.ttype != StreamTokenizer.TT_WORD || !"word".equals(tokenizer.sval)) {
+            throw new AssertionError("unexpected token");
+        }
     }
 }

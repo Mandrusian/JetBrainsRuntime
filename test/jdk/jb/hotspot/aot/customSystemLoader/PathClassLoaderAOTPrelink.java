@@ -24,8 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: the linking result of PathClassLoader classes is prepared during the AOT
- *          assembly and restored at replay, instead of being redone on first use
+ * @summary Reuse archived vtables and itables, check verification constraints, and enforce the SYSTEM CP policy.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless
@@ -42,6 +41,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 
+import jdk.test.lib.Platform;
 import jdk.test.lib.compiler.CompilerUtils;
 import jdk.test.lib.helpers.ClassFileInstaller;
 import jdk.test.lib.process.OutputAnalyzer;
@@ -86,6 +86,9 @@ public class PathClassLoaderAOTPrelink {
         System.out.println("CASE: prelinked cache");
         String prelinked = createCache("prelinked", List.of());
         OutputAnalyzer assembly = lastAssembly;
+        if (Platform.isDebugBuild()) {
+            assembly.shouldMatch("Verified [1-9][0-9]* archived SYSTEM member CP entries");
+        }
         for (String name : PUBLISHED) {
             assembly.shouldContain("] custom poc.link." + name + " prelinked");
         }
@@ -95,14 +98,19 @@ public class PathClassLoaderAOTPrelink {
                 .shouldMatch("custom system loader: 9 of 10 class\\(es\\) prelinked, [1-9][0-9]* builtin class\\(es\\) initiated")
                 // field, virtual, interface and special method entries, within the set and to builtin classes
                 .shouldMatch("archived field  CP entry \\[ *\\d+\\]: poc/link/Registry => poc/link/Registry.count:I")
+                .shouldMatch("archived field  CP entry \\[ *\\d+\\]: poc/link/Registry => java/io/StreamTokenizer.ttype:I")
+                .shouldMatch("reverted field  CP entry \\[ *\\d+\\]: poc/link/Registry => java/io/StreamTokenizer.sval:Ljava/lang/String;")
                 // an inherited field, resolved through the subclass: Rect.width is declared by AbstractShape
                 .shouldMatch("archived field  CP entry \\[ *\\d+\\]: poc/link/Rect => poc/link/Rect.width:I")
                 // entries to a class of the set that is not a supertype are not archived (resolved on use)
                 .shouldNotMatch("archived method CP entry \\[ *\\d+\\]: poc/link/LinkApp poc/link/Registry.add:\\(Lpoc/link/Shape;\\)V")
                 .shouldNotMatch("archived interface method CP entry \\[ *\\d+\\]: poc/link/Registry poc/link/Shape.area:\\(\\)I")
-                .shouldMatch("archived interface method CP entry \\[ *\\d+\\]: poc/link/Registry java/util/List.add:")
+                // Reference signatures must go through ordinary resolution to establish loader constraints.
+                .shouldMatch("reverted method CP entry \\[ *\\d+\\]: poc/link/Registry java/util/List.add:\\(Ljava/lang/Object;\\)Z")
+                .shouldMatch("archived interface method CP entry \\[ *\\d+\\]: poc/link/Registry java/util/List.size:\\(\\)I")
                 .shouldMatch("archived method CP entry \\[ *\\d+\\]: poc/link/Rect poc/link/AbstractShape.<init>:\\(I\\)V")
-                .shouldMatch("archived method CP entry \\[ *\\d+\\]: poc/link/Registry java/lang/StringBuilder.append:")
+                .shouldMatch("reverted method CP entry \\[ *\\d+\\]: poc/link/Registry java/lang/StringBuilder.append:\\(C\\)Ljava/lang/StringBuilder;")
+                .shouldMatch("archived method CP entry \\[ *\\d+\\]: poc/link/Registry java/lang/Number.longValue:\\(\\)J")
                 .shouldMatch("archived klass  CP entry \\[ *\\d+\\]: poc/link/Registry unreg => java/util/ArrayList boot")
                 // A class of the loader that is not AOT-linked keeps only the upstream entries of unregistered classes
                 // (holder and supertypes), not those the training kept for the set.

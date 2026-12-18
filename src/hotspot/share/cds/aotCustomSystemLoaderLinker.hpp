@@ -40,8 +40,8 @@ template <typename T> class Array;
 // Replay binds the constructed loader through protocol v1 before it becomes
 // the system loader. Classes are installed on request with their supertypes;
 // their archived CP entries name only themselves, their supertypes and builtin
-// classes. Recoverable failures retain progress for another attempt.
-// JVMTI transformation withdraws the affected class from archived installation.
+// classes. If installation fails or a ClassFileLoadHook is active, the loader
+// defines the class from bytes on the ordinary path.
 class AOTCustomSystemLoaderLinker : AllStatic {
 public:
   // Loader type used in archived loader constraints, alongside the builtin types.
@@ -58,17 +58,10 @@ public:
   static bool is_trained_class(InstanceKlass* holder) NOT_CDS_RETURN_(false);
 
   // Enforce archived-name ownership unless the class has been withdrawn.
-  static InstanceKlass* define_as_install(Symbol* name, Handle loader, Handle protection_domain,
-                                          ClassFileStream* st, TRAPS) NOT_CDS_RETURN_(nullptr);
   static void before_definition(Symbol* name, Handle loader, TRAPS) NOT_CDS_RETURN;
   static InstanceKlass* find_or_restore(Symbol* name, Handle loader, TRAPS) NOT_CDS_RETURN_(nullptr);
   static void check_loaded_class(Symbol* name, Handle loader,
                                  InstanceKlass* k, TRAPS) NOT_CDS_RETURN;
-
-  // Restore retry and completion of individual definition steps.
-  static bool is_resuming_restore() NOT_CDS_RETURN_(false);
-  static bool is_added_to_loader(const InstanceKlass* k) NOT_CDS_RETURN_(false);
-  static void note_added_to_loader(const InstanceKlass* k) NOT_CDS_RETURN;
 
   // Repair references missed by redefinition while the class was outside CLD lists.
   static void adjust_for_redefinitions(InstanceKlass* ik) NOT_CDS_RETURN;
@@ -115,22 +108,12 @@ public:
   static void check_registration(TRAPS) NOT_CDS_RETURN;
 
   // WhiteBox support and fault injection, enabled only through WhiteBoxAPI.
-  enum RestoreFailurePoint {
-    NO_FAILURE,
-    FAIL_MIRROR,
-    FAIL_REFS,
-    FAIL_ADDCLASS,
-    FAIL_ADDCLASS_AFTER
-  };
-  static bool should_inject_restore_failure(const Klass* k,
-                                           RestoreFailurePoint point) NOT_CDS_RETURN_(false);
-  static void maybe_pause_in_restore(Klass* k) NOT_CDS_RETURN;
   static jint restore_control(jint op) NOT_CDS_RETURN_(-1);
 
   // Restore state and InstanceKlass initialization state without installation.
   static jint class_state(Symbol* name) NOT_CDS_RETURN_(-1);
 
-  // Visibility in CLD, mirror, dictionary and hierarchy, plus installation progress.
+  // Visibility in CLD, mirror, dictionary and hierarchy.
   static jint class_info_for_testing(Symbol* name,
                                     JavaThread* current) NOT_CDS_RETURN_(-1);
 

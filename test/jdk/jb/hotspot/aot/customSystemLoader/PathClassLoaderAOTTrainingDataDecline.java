@@ -24,8 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: builtin TrainingData and archived method profiles that refer to classes of the
- *          SYSTEM set are safe when the set is declined and the builtin part of the cache stays in use
+ * @summary Handle archived profiles that reference SYSTEM classes when binding is declined.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.compiler2.enabled
@@ -128,8 +127,9 @@ public class PathClassLoaderAOTTrainingDataDecline {
         }
 
         System.out.println("CASE: declined, TrainingData replay with AOTCompileEagerly");
-        OutputAnalyzer eager = replay(cache, "auto", List.of(DECLINE, "-XX:+AOTCompileEagerly", "-Xlog:training=trace"), "run");
-        eager.shouldHaveExitValue(0)
+        OutputAnalyzer eagerCompilation = replay(cache, "auto",
+            List.of(DECLINE, "-XX:+AOTCompileEagerly", "-Xlog:training=trace"), "run");
+        eagerCompilation.shouldHaveExitValue(0)
              .shouldContain("Not publishing AOT-linked classes for the custom system class loader")
              // the KlassTrainingData of Consumer reaches the CompileTrainingData of Adder.accept
              .shouldMatch("CTD \\[SYM\\]\\.accept\\(Ljava/lang/Object;\\)V#\\d+L\\d")

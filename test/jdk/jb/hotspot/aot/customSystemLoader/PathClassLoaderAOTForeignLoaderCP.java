@@ -24,11 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: the CP entries of a class of another custom loader (a URLClassLoader created by an application
- *          of the system PathClassLoader) follow the upstream policy for unregistered classes, whether the SYSTEM set
- *          is linked or not: the same klass and field entries are archived in every assembly (upstream JDK 25 archives
- *          the holder, its supertype and the two field entries). Classes of the system loader whose set is declined
- *          after the training keep only the holder and its supertypes.
+ * @summary Keep the ordinary CDS constant-pool policy for classes from other custom loaders.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless

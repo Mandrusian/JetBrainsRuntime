@@ -41,13 +41,11 @@
 #include "cds/metaspaceShared.hpp"
 #include "cds/runTimeClassInfo.hpp"
 #include "cds/unregisteredClasses.hpp"
-#include "classfile/classFileParser.hpp"
 #include "classfile/classFileStream.hpp"
 #include "classfile/classLoader.hpp"
 #include "classfile/classLoaderData.inline.hpp"
 #include "classfile/classLoaderDataGraph.hpp"
 #include "classfile/classLoaderExt.hpp"
-#include "classfile/classLoadInfo.hpp"
 #include "classfile/dictionary.hpp"
 #include "classfile/javaClasses.hpp"
 #include "classfile/javaClasses.inline.hpp"
@@ -81,9 +79,6 @@
 #include "runtime/mutexLocker.hpp"
 #include "utilities/resourceHash.hpp"
 #include "utilities/stringUtils.hpp"
-#if INCLUDE_JFR
-#include "jfr/support/jfrKlassExtension.hpp"
-#endif
 
 SystemDictionaryShared::ArchiveInfo SystemDictionaryShared::_static_archive;
 SystemDictionaryShared::ArchiveInfo SystemDictionaryShared::_dynamic_archive;
@@ -170,56 +165,14 @@ bool SystemDictionaryShared::claim_aot_linked_custom_class(InstanceKlass* ik,
 InstanceKlass* SystemDictionaryShared::restore_aot_linked_custom_class(InstanceKlass* ik,
                                                                       Handle class_loader,
                                                                       Handle protection_domain,
-                                                                      bool resume,
                                                                       TRAPS) {
   assert(CDSConfig::is_using_aot_linked_classes(), "sanity");
   assert(ik->class_loader_data() == ClassLoaderData::class_loader_data(class_loader()), "claimed");
   HandleMark hm(THREAD);
   Handle lock_object = get_loader_lock_or_null(class_loader);
   ObjectLocker ol(lock_object, THREAD);
-  if (!resume) {
-    PackageEntry* pkg_entry = CDSProtectionDomain::get_package_entry_from_class(ik, class_loader);
-    return restore_custom_set_class(ik, class_loader, protection_domain, pkg_entry, false, THREAD);
-  }
-  // The first attempt already replaced the archived package entry with the runtime entry.
-  // Passing null lets set_package look it up by name.
-  return restore_custom_set_class(ik, class_loader, protection_domain, nullptr, true, THREAD);
-}
-
-InstanceKlass* SystemDictionaryShared::define_custom_class_from_hook(Symbol* class_name,
-                                                                    Handle class_loader,
-                                                                    Handle protection_domain,
-                                                                    const char* source,
-                                                                    unsigned char* ptr,
-                                                                    unsigned char* end_ptr,
-                                                                    JvmtiCachedClassFileData* cached_class_file,
-                                                                    TRAPS) {
-  ResourceMark rm(THREAD);
-  ClassLoaderData* loader_data = ClassLoaderData::class_loader_data(class_loader());
-  ClassFileStream* stream = new ClassFileStream(ptr, pointer_delta_as_int(end_ptr, ptr), source,
-                                                /* from_boot_loader_modules_image */ false,
-                                                /* from_class_file_load_hook */ true);
-  ClassLoadInfo cl_info(protection_domain);
-  InstanceKlass* new_ik = nullptr;
-  {
-    ClassFileParser parser(stream, class_name, loader_data, &cl_info, ClassFileParser::BROADCAST, nullptr, THREAD);
-    if (!HAS_PENDING_EXCEPTION) {
-      const ClassInstanceInfo* cl_inst_info = cl_info.class_hidden_info_ptr();
-      new_ik = parser.create_instance_klass(true /* changed_by_loadhook */, *cl_inst_info, THREAD);
-    }
-    if (HAS_PENDING_EXCEPTION) {
-      os::free(cached_class_file);
-      return nullptr;
-    }
-    if (cached_class_file != nullptr) {
-      new_ik->set_cached_class_file(cached_class_file);
-    }
-    JFR_ONLY(ON_KLASS_CREATION(new_ik, parser, THREAD);)
-  }
-  HandleMark hm(THREAD);
-  Handle lock_object = get_loader_lock_or_null(class_loader);
-  ObjectLocker ol(lock_object, THREAD);
-  return find_or_define_instance_class(class_name, class_loader, new_ik, THREAD);
+  PackageEntry* pkg_entry = CDSProtectionDomain::get_package_entry_from_class(ik, class_loader);
+  return restore_custom_set_class(ik, class_loader, protection_domain, pkg_entry, THREAD);
 }
 
 InstanceKlass* SystemDictionaryShared::define_aot_linked_custom_class(InstanceKlass* ik,
@@ -261,8 +214,6 @@ InstanceKlass* SystemDictionaryShared::restore_claimed_class(InstanceKlass* ik,
                                                             Handle protection_domain,
                                                             const ClassFileStream* cfs,
                                                             TRAPS) {
-  // Not holding SharedDictionary_lock
-
   // No longer holding SharedDictionary_lock
   // No need to lock, as <ik> can be held only by a single thread.
 

@@ -24,8 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: a JVMCI compiler declines the AOT-linked classes of the PathClassLoader
- *          system loader at the binding, before any class is installed; the JVMCI interface alone does not
+ * @summary Decline SYSTEM binding when a JVMCI compiler is enabled.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.jvmci

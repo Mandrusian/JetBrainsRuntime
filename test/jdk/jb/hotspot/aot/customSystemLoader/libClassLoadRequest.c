@@ -28,7 +28,8 @@
 
 // Startup agent (-agentpath:<lib>=<internal name of the trigger>:<binary name of the request>): in the ClassLoad
 // callback of the trigger class, requests the other class from the trigger's loader on the same thread
-// (Class.forName(name, false, loader)) and reports the outcome. ClassLoad is posted after the dictionary update.
+// (Class.forName(name, false, loader)) and reports the outcome. The special request "throw" leaves a JNI
+// exception pending instead. ClassLoad is posted after the dictionary update.
 static jvmtiEnv* jvmti;
 static char trigger[256];  // class signature, "L<internal name>;"
 static char request[256];
@@ -41,6 +42,13 @@ static void JNICALL class_load(jvmtiEnv* env, JNIEnv* jni, jthread thread, jclas
   (*env)->Deallocate(env, (unsigned char*)sig);
   if (!match) return;
   requested = 1;
+  if (strcmp(request, "throw") == 0) {
+    jclass exception = (*jni)->FindClass(jni, "java/lang/IllegalStateException");
+    if (exception != NULL) {
+      (*jni)->ThrowNew(jni, exception, "ClassLoad callback failed");
+    }
+    return;
+  }
   jobject loader = NULL;
   (*env)->GetClassLoader(env, klass, &loader);
   jclass cls = (*jni)->FindClass(jni, "java/lang/Class");

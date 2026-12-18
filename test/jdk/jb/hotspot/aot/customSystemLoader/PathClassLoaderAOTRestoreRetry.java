@@ -24,15 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: an exception after the constraint binding of a lazily installed class of the SYSTEM set
- *          (test-only failures of the mirror, the resolved references, an array class, ClassLoader.addClass before
- *          and after the call) goes to the requester; the class keeps what the attempt did and the next request
- *          continues from there: READY, once on the CLD list (with its array classes), usable. Also with a full GC
- *          between the attempts (heap verification on debug builds) and with requesters waiting for the failing
- *          attempt (each gets its own attempt while the injection lasts). Loader constraints are checked by the
- *          define at each attempt: a constraint added by another loader before it gives the outcome of
- *          -XX:AOTMode=off.
- *          A completed ClassLoader.addClass is not repeated (one entry in ClassLoader.classes).
+ * @summary A failed SYSTEM installation withdraws the class, cleans up metadata, and retries from bytes.
  * @requires vm.jvmti
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
@@ -59,10 +51,7 @@ import jtreg.SkippedException;
 
 // Requires the real PathClassLoader JAR as PathClassLoaderAOTLinking (-Dpathclassloader.jar=<path>).
 public class PathClassLoaderAOTRestoreRetry {
-    static final String OOM = "java.lang.OutOfMemoryError: Java heap space";
-    static final String SOE = "java.lang.StackOverflowError: null";
     static String classPath;
-    static String childJar;
     static String cache;
 
     public static void main(String[] args) throws Exception {
@@ -79,11 +68,6 @@ public class PathClassLoaderAOTRestoreRetry {
         }
         Path appJar = Path.of("lazy-app.jar").toAbsolutePath();
         JarUtils.createJarFile(appJar, appClasses);
-        if (!CompilerUtils.compile(src.resolve("child"), Path.of("child-classes"), "-cp", appClasses.toString())) {
-            throw new RuntimeException("Compilation of the child classes failed");
-        }
-        childJar = Path.of("lazy-child.jar").toAbsolutePath().toString();
-        JarUtils.createJarFile(Path.of(childJar), Path.of("child-classes"));
         classPath = pclJar + File.pathSeparator + appJar;
         cache = Path.of("retry.aot").toAbsolutePath().toString();
 
@@ -92,145 +76,62 @@ public class PathClassLoaderAOTRestoreRetry {
         java(List.of("-XX:AOTMode=create", "-XX:AOTConfiguration=retry.aotconfig", "-XX:AOTCache=" + cache))
             .shouldHaveExitValue(0);
 
-        // point, exception, step, failures seen by three requesters with two injected failures (addclass-after: the
-        // completed addClass is not repeated, so the second injection is never reached)
-        String[][] points = {{"mirror", OOM, "restore", "2"}, {"refs", OOM, "restore", "2"},
-                             {"addclass", SOE, "define", "2"}, {"addclass-after", OOM, "define", "1"}};
-        for (String[] p : points) {
-            String point = p[0], error = p[1], step = p[2];
-            int waiterFailures = Integer.parseInt(p[3]);
-            System.out.println("CASE: " + point + ", one request fails, the next one continues");
-            retry("poc.lazy.Leaf", "poc.lazy.Leaf:" + point, 0, false)
-                .shouldContain("FIRST " + error)
-                .shouldMatch("Install of AOT-linked class poc.lazy.Leaf of the custom system class loader failed \\("
-                             + step + "\\), to be continued")
-                .shouldContain("STATE_BETWEEN class=0x300")                       // PENDING
-                .shouldContain("RETRY class class poc.lazy.Leaf")
-                .shouldContain("STATE_AFTER class=0x2 alive=1/0/0")
-                .shouldContain("USE poc.lazy.Leaf [[Lpoc.lazy.Leaf; loader=true");
-            System.out.println("CASE: " + point + ", a full GC between the attempts (class with supertypes and archived arrays)");
-            retry("poc.lazy.Mid", "poc.lazy.Mid:" + point, 0, true)
-                .shouldContain("FIRST " + error)
-                .shouldContain("STATE_BETWEEN class=0x300")
-                .shouldContain("GC_BETWEEN done")
-                .shouldContain("RETRY class class poc.lazy.Mid")
-                .shouldContain("STATE_AFTER class=0x2 alive=1/1/1")
-                .shouldContain("USE sub:base [[Lpoc.lazy.Mid; loader=true");
-            System.out.println("CASE: " + point + ", two requesters wait for the failing attempt; two failures injected");
-            OutputAnalyzer w = retry("poc.lazy.Leaf", "poc.lazy.Leaf:" + point + ":2", 2, false,
-                                     "-Djdk.test.aot.restorePause=poc.lazy.Leaf:after-claim")
-                .shouldContain("RELEASING")
-                .shouldContain("STATE_BETWEEN class=0x201")
-                .shouldContain("STATE_AFTER class=0x2 alive=1/0/0");
-            expectCount(w, "RESULT " + error, waiterFailures);
-            expectCount(w, "RESULT class class poc.lazy.Leaf", 3 - waiterFailures);
-        }
+        retry("poc.lazy.Leaf", 0, "claim", false)
+            .shouldContain("FIRST java.lang.InternalError: injected install failure")
+            .shouldContain("STATE_BETWEEN class=0x400")
+            .shouldContain("RETRY class class poc.lazy.Leaf")
+            .shouldContain("RETRY_SHARED false");
 
-        System.out.println("CASE: define fails in addClass (before / after the call); before the next request the child "
-                           + "loader defines its own Shared and adds a constraint: the outcome of ordinary loading; the "
-                           + "PENDING class is not loaded, not in the dictionary or the hierarchy, also after a full GC");
-        List<String> verifyGC = Platform.isDebugBuild() ? List.of("-XX:+VerifyBeforeGC", "-XX:+VerifyAfterGC") : List.of();
-        for (String injection : List.of("addclass", "addclass-after"))
-        for (List<String> mode : List.of(List.of("-XX:AOTMode=off"),
-                                         List.of("-XX:AOTMode=on", "-XX:AOTCache=" + cache))) {
-            List<String> options = new ArrayList<>(mode);
-            options.addAll(verifyGC);
-            String entries = injection.equals("addclass") ? "entries=0 distinct=0" : "entries=1 distinct=1";
-            OutputAnalyzer o = app(options, "poc.lazy.Shared:" + injection, "retrybind", childJar)
-                .shouldContain("RETRY3 java.lang.LinkageError: loader constraint violation")
-                .shouldMatch("PENDING_INFO_AFTER_GC .*" + entries)
-                .shouldContain("FIRST " + (injection.equals("addclass") ? SOE : OOM))
-                .shouldContain("CALLER value api")
-                .shouldContain("RETRY1 java.lang.LinkageError: loader constraint violation: loader com.intellij.util.lang.PathClassLoader")
-                .shouldMatch("RETRY2 java.lang.LinkageError: loader constraint violation: .* wants to load class poc.lazy.Shared")
-                .shouldContain("CALLER_AGAIN value api");
-            if (mode.size() > 1) {
-                String visible = "cldList=true mirror=true loaded=false dictionary=false hierarchy=false progress="
-                                 + (injection.equals("addclass") ? "3" : "4");
-                o.shouldContain("PENDING_INFO " + visible + " " + entries)
-                 .shouldContain("PENDING_INFO_AFTER_GC " + visible + " " + entries)
-                 .shouldContain("STATE_BETWEEN constraint=0")                    // the failed define recorded nothing
-                 .shouldContain("STATE_AFTER_CALLER constraint=2")
-                 .shouldMatch("Install of AOT-linked class poc.lazy.Shared of the custom system class loader failed "
-                              + "\\(define\\), to be continued: java.lang.LinkageError: loader constraint violation");
-            }
-        }
+        retry("poc.lazy.Mid", 0, "before-define", true)
+            .shouldContain("FIRST java.lang.OutOfMemoryError")
+            .shouldContain("STATE_BETWEEN class=0x400")
+            .shouldContain("removed from the class loader data")
+            .shouldContain("GC_BETWEEN done")
+            .shouldContain("CLEANUP cldList=false mirror=false loaded=false dictionary=false hierarchy=false")
+            .shouldContain("RETRY class class poc.lazy.Mid")
+            .shouldContain("RETRY_SHARED false")
+            .shouldContain("USE ");
 
-        System.out.println("CASE: a constraint added while the install is restored and before its define: it wins, the "
-                           + "define fails with the LinkageError, the class stays PENDING (as constraint first with AOT off)");
-        app(List.of("-XX:AOTMode=on", "-XX:AOTCache=" + cache,
-                    "-Djdk.test.aot.restorePause=poc.lazy.Shared:before-define"),
-            "none", "visibility", childJar)
-            .shouldContain("CALLER_DURING value api")
-            .shouldContain("ATTEMPT java.lang.LinkageError: loader constraint violation: loader com.intellij.util.lang.PathClassLoader")
-            .shouldContain("STATE_AFTER_ATTEMPT constraint=2 cldList=true mirror=true loaded=false dictionary=false "
-                           + "hierarchy=false progress=3")
-            .shouldContain("CALLER_AFTER value api")
-            .shouldContain("RETRY java.lang.LinkageError: loader constraint violation: loader com.intellij.util.lang.PathClassLoader");
+        retry("poc.lazy.Base", 2, "before-define", false)
+            .shouldContain("RESULT java.lang.OutOfMemoryError")
+            .shouldContain("RESULT class class poc.lazy.Base")
+            .shouldContain("STATE_BETWEEN class=0x400")
+            .shouldContain("RETRY_SHARED false");
 
-        System.out.println("CASE: asynchronous exception in ClassLoader.addClass after the append (JVMTI StopThread from "
-                           + "a breakpoint, agent loaded at startup): lazy installation and ordinary loading");
         String agent = "-agentpath:" + Path.of(System.getProperty("test.nativepath"),
                                                System.mapLibraryName("AddClassAsyncException")) + "=Lpoc/lazy/Leaf;";
-        app(List.of("-XX:AOTMode=off", agent), "none", "async")
-            .shouldContain("ASYNC_STOP_THREAD Lpoc/lazy/Leaf; err=0")
-            .shouldContain("FIRST java.lang.InternalError: asynchronous (JVMTI StopThread) entries=1 distinct=1")
-            .shouldContain("RETRY class class poc.lazy.Leaf entries=2 distinct=2");
-        // with the lazy set (startup agents are supported by capability): the same count of ClassLoader.classes
-        // entries as ordinary loading; the archived class is defined once (one distinct mirror)
-        app(List.of("-XX:AOTMode=on", "-XX:AOTCache=" + cache, agent), "none", "async")
-            .shouldContain("Bound 10 AOT-linked class(es) in the custom system class loader")
-            .shouldContain("ASYNC_STOP_THREAD Lpoc/lazy/Leaf; err=0")
-            .shouldContain("FIRST java.lang.InternalError: asynchronous (JVMTI StopThread) entries=1 distinct=1")
-            .shouldContain("RETRY class class poc.lazy.Leaf entries=2 distinct=1");
-
-        System.out.println("CASE: repeated addClass failures: entries of the class in ClassLoader.classes");
-        List<String> lazy = List.of("-XX:AOTMode=on", "-XX:AOTCache=" + cache);
-        app(lazy, "poc.lazy.Leaf:addclass-after:5", "addrepeat", "poc.lazy.Leaf")
-            .shouldContain("ADDREPEAT class class poc.lazy.Leaf failures=1 entries=1 distinct=1 sameAsResult=1");
-        app(lazy, "poc.lazy.Leaf:addclass:5", "addrepeat", "poc.lazy.Leaf")
-            .shouldContain("ADDREPEAT class class poc.lazy.Leaf failures=5 entries=1 distinct=1 sameAsResult=1");
-        // reference: ordinary loading keeps one class per attempt whose addClass completed
-        app(List.of("-XX:AOTMode=off"), "poc.lazy.Leaf:addclass-after:5", "addrepeat", "poc.lazy.Leaf")
-            .shouldContain("ADDREPEAT class class poc.lazy.Leaf failures=5 entries=6 distinct=6 sameAsResult=1");
-        for (String array : List.of("[Lpoc.lazy.Mid;", "[[Lpoc.lazy.Mid;")) {
-            System.out.println("CASE: mirror of the array class " + array + " (outer dimension restored before), GC between");
-            retry("poc.lazy.Mid", array + ":mirror", 0, true)
-                .shouldContain("Injected restore failure at mirror of " + array)
-                .shouldContain("FIRST " + OOM)
-                .shouldContain("RETRY class class poc.lazy.Mid")
-                .shouldContain("STATE_AFTER class=0x2 alive=1/1/1")
-                .shouldContain("USE sub:base [[Lpoc.lazy.Mid; loader=true");
+        for (String mode : List.of("off", "on")) {
+            List<String> options = new ArrayList<>(List.of("-XX:AOTMode=" + mode, agent));
+            if (mode.equals("on")) {
+                options.add("-XX:AOTCache=" + cache);
+            }
+            options.addAll(List.of("poc.lazy.LazyApp", "asyncwithdraw"));
+            OutputAnalyzer out = java(options).shouldHaveExitValue(0)
+                .shouldContain("ASYNC_STOP_THREAD Lpoc/lazy/Leaf; err=0")
+                .shouldContain("FIRST java.lang.InternalError: asynchronous (JVMTI StopThread)")
+                .shouldContain("RETRY class class poc.lazy.Leaf shared=false");
+            if (mode.equals("on")) {
+                out.shouldContain("CLEANUP cldList=false mirror=false loaded=false dictionary=false hierarchy=false");
+            }
         }
     }
 
-    static OutputAnalyzer app(List<String> mode, String injection, String... appArgs) throws Exception {
-        List<String> options = new ArrayList<>(mode);
-        options.addAll(List.of("-Xlog:aot=info", "-Djdk.test.aot.injectRestoreFailure=" + injection, "poc.lazy.LazyApp"));
-        options.addAll(List.of(appArgs));
-        return java(options).shouldHaveExitValue(0).shouldContain("LAZY_APP_COMPLETED " + appArgs[0]);
-    }
-
-    static void expectCount(OutputAnalyzer out, String line, int expected) {
-        long n = out.getStdout().lines().filter(l -> l.equals(line)).count();
-        if (n != expected) {
-            throw new RuntimeException("expected " + expected + " x '" + line + "', got " + n);
+    static OutputAnalyzer retry(String cls, int waiters, String failure, boolean gc) throws Exception {
+        List<String> options = new ArrayList<>(List.of("-XX:AOTMode=on", "-XX:AOTCache=" + cache, "-Xlog:aot=info"));
+        if (failure.equals("claim")) {
+            // LazyApp and ChildFirst are installed before Leaf.
+            options.add("-Djdk.test.aot.injectInstallFailureAtClaim=3");
+        } else {
+            options.add("-Djdk.test.aot.injectFailureBeforeDefine=" + cls);
         }
-    }
-
-    static OutputAnalyzer retry(String cls, String injection, int waiters, boolean gc, String... extra) throws Exception {
-        List<String> options = new ArrayList<>(List.of("-XX:AOTMode=on",
-                                                       "-XX:AOTCache=" + cache, "-Xlog:aot=info",
-                                                       "-Djdk.test.aot.injectRestoreFailure=" + injection));
+        if (waiters > 0) {
+            options.add("-Djdk.test.aot.restorePause=" + cls + ":before-define");
+        }
         if (gc && Platform.isDebugBuild()) {
             options.addAll(List.of("-XX:+VerifyBeforeGC", "-XX:+VerifyAfterGC"));
         }
-        options.addAll(List.of(extra));
         options.addAll(List.of("poc.lazy.LazyApp", "retry", cls, Integer.toString(waiters), gc ? "gc" : "nogc"));
-        return java(options).shouldHaveExitValue(0)
-                            .shouldContain("Injected restore failure at")
-                            .shouldContain("LAZY_APP_COMPLETED retry")
-                            .shouldNotContain("DEADLOCK_SUSPECTED");
+        return java(options).shouldHaveExitValue(0).shouldContain("LAZY_APP_COMPLETED retry");
     }
 
     static OutputAnalyzer java(List<String> extra) throws Exception {

@@ -24,14 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: lazy installation of the SYSTEM set: classes are installed on request with their
- *          supertypes; the first install is exercised with a VM pause (concurrent requests, subclass and
- *          supertype, definition from bytes, use between the dictionary insert and READY); loader
- *          constraints are checked by the define (SystemDictionary::check_constraints) as for an ordinary
- *          definition: a constraint added before the check wins (the request gets the LinkageError, the class
- *          stays PENDING), one added after the dictionary insert loses (both sides of the constraint, no entry and
- *          an entry without a class, waiting requesters, class unloading GC while the class is restored and not
- *          defined)
+ * @summary Install SYSTEM classes on demand and check concurrent requests, failures, and class unloading.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless
@@ -129,26 +122,14 @@ public class PathClassLoaderAOTLazy {
             .shouldMatch("LOADCLASS2 base=true superOk=true define=java.lang.LinkageError: .*attempted duplicate class definition "
                          + "for poc.lazy.Sub.* alive=11");
 
-        System.out.println("CASE: failure after the claim, before the install, with a waiting requester: fatal");
-        // claims: 1 LazyApp, 2 ChildFirst (named by LazyApp's verification constraint, loaded by its link), 3 Base
-        java(lazyOptions("injectwait", List.of(PAUSE + "after-claim", "-Djdk.test.aot.injectInstallFailureAtClaim=3")))
-            .shouldHaveExitValue(1)
+        System.out.println("CASE: failure after claim withdraws Base and unblocks both requesters");
+        lazy("injectwait", List.of(PAUSE + "after-claim", "-Djdk.test.aot.injectInstallFailureAtClaim=3",
+                                  "-Djdk.test.aot.injectInstallFailureMessage=none"))
             .shouldContain("Install of poc.lazy.Base paused after the claim")
-            .shouldContain("RELEASING")
-            .shouldContain("Injected install failure after the claim of poc.lazy.Base (claim 3), before it is installed")
-            .shouldContain("Unexpected exception when loading aot-linked classes.")
-            .shouldContain(RUN_TIME_EXIT).shouldNotContain("Error occurred during initialization of VM")
-            .shouldNotContain("WAITER_CONTINUED").shouldNotContain("INJECTWAIT_NOT_EXPECTED")
-            .shouldNotContain("LAZY_APP_COMPLETED");
-        System.out.println("CASE: failure without a message (as a VM-thrown StackOverflowError): controlled exit, no crash");
-        java(lazyOptions("basic", List.of("-Djdk.test.aot.injectInstallFailureAtClaim=1",
-                                          "-Djdk.test.aot.injectInstallFailureMessage=none")))
-            .shouldHaveExitValue(1)
-            .shouldMatch("Injected install failure after the claim of \\S+ \\(claim 1\\)")
-            .shouldContain("java.lang.StackOverflowError: (no message)")
-            .shouldContain("Unexpected exception when loading aot-linked classes.")
-            .shouldContain(RUN_TIME_EXIT).shouldNotContain("Error occurred during initialization of VM")
-            .shouldNotContain("LAZY_APP_COMPLETED");
+            .shouldContain("CLAIM_FAILURE java.lang.StackOverflowError")
+            .shouldContain("CLAIM_RETRY class class poc.lazy.Base")
+            .shouldContain("CLAIM_SUB class class poc.lazy.Sub")
+            .shouldContain("Withdrawn AOT-linked class poc.lazy.Base");
         System.out.println("CASE: requests (findLoadedClass, the VM install) near the end of the stack: a StackOverflowError "
                            + "goes to the requester and the install continues one frame higher; the only allowed outcome "
                            + "is the installed class (no VM crash, no VM exit, no other error)");
@@ -156,16 +137,14 @@ public class PathClassLoaderAOTLazy {
             .shouldMatch("DEEP_REQUEST class class poc.lazy.Leaf soes=(some|none)")
             .shouldNotContain("Unexpected exception when loading aot-linked classes.")
             .shouldNotContain("Exception in thread");
-        System.out.println("CASE: requests through Class.forName (the loader's loadClass) near the end of the stack, "
-                           + "several offsets: the class after the StackOverflowErrors, lazy as ordinary loading");
+        System.out.println("CASE: Class.forName near the end of the stack, then retry after unwinding");
         for (int pad = 0; pad < 6; pad++) {
             java(List.of("-XX:AOTMode=off", "poc.lazy.LazyApp", "deepforname", Integer.toString(pad)))
                 .shouldHaveExitValue(0).shouldContain("DEEP_FORNAME class class poc.lazy.Leaf");
-            lazy("deepforname", List.of(Integer.toString(pad)))
+            lazy("deepforname-retry", List.of(Integer.toString(pad)))
                 .shouldContain("DEEP_FORNAME class class poc.lazy.Leaf")
                 .shouldNotContain("Recursive update");
         }
-        originalReproduction();
         System.out.println("CASE: failure after a lazy install (class in the dictionary): fatal");
         // installs: 1 LazyApp, 2 ChildFirst (by LazyApp's link), 3 Base
         java(lazyOptions("basic", List.of("-Djdk.test.aot.injectPublicationFailureAfter=3")))
@@ -186,8 +165,7 @@ public class PathClassLoaderAOTLazy {
         lazy("constraint", List.of(childJar))
             .shouldContain("CALLER api")
             .shouldContain("REQUEST1 " + expected).shouldContain("REQUEST2 " + expected)
-            .shouldMatch("Install of AOT-linked class poc.lazy.Shared of the custom system class loader failed \\(define\\), "
-                         + "to be continued: java.lang.LinkageError: loader constraint violation")
+            .shouldContain("Withdrawn AOT-linked class poc.lazy.Shared")
             .shouldContain("LAZY_APP_COMPLETED constraint");
         constraintOrders(expected);
     }
@@ -218,14 +196,14 @@ public class PathClassLoaderAOTLazy {
                 String added = side.equals("callee") ? "value api" : "value childapi";
                 for (String pause : List.of("after-claim", "before-define")) {
                     System.out.println("CASE: race " + entry + "/" + side + ", paused " + pause + ": the constraint wins, "
-                                       + "the request gets the LinkageError, the class stays PENDING");
+                                       + "the request gets the LinkageError, the class is withdrawn");
                     lazy("race", List.of(SHARED_PAUSE + pause, "-Xlog:class+loader+constraints=info", childJar, entry, side))
                         .shouldContain("STATE_BEFORE_REQUEST constraint=" + before)
                         .shouldContain("STATE_AT_PAUSE constraint=" + before + " class=0x100")   // claimed, allocated
                         .shouldContain("CONFLICT " + added)
                         .shouldContain("STATE_AFTER_CONFLICT constraint=2")
                         .shouldContain("SHARED java.lang.LinkageError: " + defineFailure)
-                        .shouldContain("STATE_AFTER_REQUEST class=0x300")                       // PENDING, not loaded
+                        .shouldContain("STATE_AFTER_REQUEST class=0x400")                       // WITHDRAWN, not loaded
                         .shouldContain("REQUEST1 java.lang.LinkageError: " + defineFailure)
                         .shouldContain("REQUEST2 java.lang.LinkageError: " + defineFailure)
                         .shouldContain("CONFLICT_AGAIN " + added)
@@ -258,8 +236,8 @@ public class PathClassLoaderAOTLazy {
             .shouldContain("CONFLICT value api")
             .shouldContain("SHARED java.lang.LinkageError: " + defineFailure)
             .shouldContain("WAITER1 java.lang.LinkageError: " + defineFailure)
-            .shouldContain("WAITER2 java.lang.LinkageError: " + defineFailure)
-            .shouldContain("STATE_AFTER class=0x300 waiters=0")
+            .shouldContain("WAITER2 class null")
+            .shouldContain("STATE_AFTER class=0x400 waiters=0")
             .shouldContain("REQUEST1 java.lang.LinkageError: " + defineFailure);
         System.out.println("CASE: class unloading GC while Shared is restored and not defined");
         List<String> gc = new ArrayList<>(List.of(SHARED_PAUSE + "before-define", "-Xlog:class+unload=info"));
@@ -276,50 +254,6 @@ public class PathClassLoaderAOTLazy {
             .shouldContain("SHARED class class poc.lazy.Shared")
             .shouldContain("STATE_AFTER class=0x201")
             .shouldMatch("CALLER java.lang.LinkageError: loader constraint violation: when resolving method .*Api.take");
-    }
-
-    // The end-of-stack reproduction with the PathClassLoader JAR before the ClassLoadingLocks fix
-    // (-Dpathclassloader.jar.original): own training and cache. Allowed outcomes in lazy mode: the class, or exactly
-    // the documented issue of that JAR (stage-lazy/end-of-stack/README.md).
-    static void originalReproduction() throws Exception {
-        String original = System.getProperty("pathclassloader.jar.original");
-        if (original == null || !Files.isRegularFile(Path.of(original))) {
-            System.out.println("SKIPPED original end-of-stack reproduction: -Dpathclassloader.jar.original not set");
-            return;
-        }
-        String savedClassPath = classPath, savedCache = cache;
-        classPath = Path.of(original).toAbsolutePath() + File.pathSeparator + Path.of("lazy-app.jar").toAbsolutePath();
-        cache = Path.of("lazy-original-pcl.aot").toAbsolutePath().toString();
-        try {
-            java(List.of("-XX:AOTMode=record", "-XX:AOTConfiguration=lazy-original-pcl.aotconfig", "poc.lazy.LazyApp", "training"))
-                .shouldHaveExitValue(0).shouldContain("LAZY_APP_COMPLETED training");
-            java(List.of("-XX:AOTMode=create", "-XX:AOTConfiguration=lazy-original-pcl.aotconfig", "-XX:AOTCache=" + cache))
-                .shouldHaveExitValue(0);
-            System.out.println("CASE: original reproduction (PathClassLoader before the ClassLoadingLocks fix)");
-            for (int pad = 0; pad < 4; pad++) {
-                java(List.of("-XX:AOTMode=off", "poc.lazy.LazyApp", "deepforname", Integer.toString(pad)))
-                    .shouldHaveExitValue(0).shouldContain("DEEP_FORNAME class class poc.lazy.Leaf");
-                OutputAnalyzer forName = java(lazyOptions("deepforname", List.of(Integer.toString(pad))))
-                    .shouldNotContain("Unexpected exception when loading aot-linked classes.");
-                if (forName.getExitValue() == 0) {
-                    forName.shouldContain("DEEP_FORNAME class class poc.lazy.Leaf");
-                } else {
-                    // a StackOverflowError in the mapping function of ConcurrentHashMap.computeIfAbsent, then another in its
-                    // finally (setTabAt, still interpreted after an AOT start), leaves a reservation node in the lock map
-                    forName.shouldHaveExitValue(1)
-                           .shouldContain("Exception in thread \"main\" java.lang.IllegalStateException: Recursive update")
-                           .shouldMatch("at java.base/java.util.concurrent.ConcurrentHashMap.computeIfAbsent\\(ConcurrentHashMap.java:[0-9]+\\)\\s+"
-                                        + "at com.intellij.util.lang.ClassLoadingLocks.getOrCreateLock");
-                }
-                // the hypothesis: with setTabAt compiled before the sweep (as after a warm start) the finally completes
-                lazy("deepforname", List.of("-Dlazy.warmSetTabAt=1", Integer.toString(pad)))
-                    .shouldContain("WARM setTabAt compiled")
-                    .shouldContain("DEEP_FORNAME class class poc.lazy.Leaf");
-            }
-        } finally {
-            classPath = savedClassPath;
-            cache = savedCache;
-        }
     }
 
     static OutputAnalyzer lazy(String mode, List<String> extra) throws Exception {

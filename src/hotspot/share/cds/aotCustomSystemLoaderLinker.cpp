@@ -45,6 +45,7 @@
 #include "memory/universe.hpp"
 #include "oops/arrayKlass.hpp"
 #include "oops/constantPool.inline.hpp"
+#include "oops/cpCache.hpp"
 #include "oops/instanceKlass.hpp"
 #include "oops/klass.inline.hpp"
 #include "oops/objArrayKlass.hpp"
@@ -78,7 +79,8 @@ static const int TABLE_SIZE = 15889; // prime number
 
 // Flags per class in AOTLinkedRoleSet::prelinked() (one byte per class of the set).
 static const u1 CLASS_PRELINKED = 1;     // linking result kept in the cache
-static const u1 CLASS_CP_RESTRICTED = 2; // archived CP entries refer only to the class, its supertypes and builtin classes
+// Flag value 2 marked older caches that could retain member entries without the required loader constraints.
+static const u1 CLASS_CP_RESTRICTED = 4; // the current class and member CP policies were applied
 using RequestTable = ResourceHashtable<InstanceKlass*, Array<int>*, TABLE_SIZE, AnyObj::C_HEAP, mtClassShared>;
 using StateTable = ResourceHashtable<InstanceKlass*, bool, TABLE_SIZE, AnyObj::C_HEAP, mtClassShared>;
 using NameTable = ResourceHashtable<Symbol*, InstanceKlass*, TABLE_SIZE, AnyObj::C_HEAP, mtClassShared>;
@@ -111,36 +113,14 @@ enum ClassRestoreState : u1 {
   CLASS_ARCHIVED, // not installed
   CLASS_CLAIMED,  // being installed by one thread
   CLASS_READY,    // installed: in the loader's dictionary
-  CLASS_PENDING,  // an attempt failed after the CLD claim: claimable, continues from its progress
-  CLASS_WITHDRAWN, // terminal: not used for the name (replaced by a ClassFileLoadHook, its bytes changed, or a
-                   // supertype of the set withdrawn); the name is defined by the ordinary path
+  CLASS_WITHDRAWN = 4, // terminal: the name is defined by the ordinary path
 };
 static volatile u1* _class_states = nullptr;
-// Progress of the install of a class, written by the thread that holds the claim (CLASS_CLAIMED) and read by the
-// next claimer: what a failed attempt leaves is kept, and a retry continues from there (no rollback, no step twice).
-// Loader constraints are checked by the define itself (SystemDictionary::check_constraints), at each attempt, as for
-// an ordinary definition.
-enum ClassRestoreProgress : u1 {
-  PROGRESS_NONE,      // nothing changed
-  PROGRESS_CLAIMED,   // CLD claimed
-  PROGRESS_RESTORING, // restore_unshareable_info started (possibly partially done)
-  PROGRESS_RESTORED,  // restored; the define (ClassLoader.addClass, dictionary) remains
-  PROGRESS_ADDED,     // restored, ClassLoader.addClass completed; hierarchy and dictionary remain
-};
-static u1* _class_progress = nullptr;
-// Claim owner and attempt number, guarded by AOTCustomSystemLoaderRestore_lock.
+// Claim owner, guarded by AOTCustomSystemLoaderRestore_lock.
 static JavaThread** _class_owner = nullptr;
-static int* _attempt_serial = nullptr;
 
-struct HookFrame {
-  int _index;
-  int _serial;
-  HookFrame* _next;
-};
-static THREAD_LOCAL HookFrame* _hooks_on_this_thread = nullptr;
 static OopHandle _protection_domain;
 DEBUG_ONLY(static THREAD_LOCAL bool _restoring_on_this_thread = false;) // no loader code runs during a restore
-static THREAD_LOCAL bool _resuming_restore = false; // a repeated restore_unshareable_info of a class of the set
 static GrowableArrayCHeap<ClassPathEntry*, mtClassShared>* _class_path = nullptr;
 
 // A loader descriptor. The canonical text is recorded during
@@ -319,7 +299,7 @@ static void init_class_path(JavaThread* current) {
 // otherwise null and the reason. Resource-allocated: the caller holds a ResourceMark.
 static ClassFileStream* recorded_class_stream(InstanceKlass* ik, const char** reason, JavaThread* current) {
   if (Atomic::load_acquire(&_class_path) == nullptr) {
-    init_class_path(current); // first use at run time may race (hooks of several threads)
+    init_class_path(current);
   }
   RunTimeClassInfo* record = RunTimeClassInfo::get_for(ik);
   int size = record->crc()->_clsfile_size;
@@ -826,7 +806,8 @@ static const char* encode_descriptor(Handle loader, const char* profile, objArra
       return "null bypass prefix";
     }
     char* p = java_lang_String::as_utf8_string(prefix);
-    if (strchr(p, '\n') != nullptr) {
+    size_t length = strlen(p);
+    if (length == 0 || p[length - 1] == '.' || p[length - 1] == '/' || strchr(p, '\n') != nullptr) {
       return "unsupported bypass prefix";
     }
     for (char* c = p; *c != '\0'; c++) {
@@ -887,7 +868,7 @@ static void describe_mismatch(const char* recorded, const char* current, outputS
 }
 
 // Check everything that can make the publication fail. Runs only VM code: no call into the
-// loader and no user callback.
+// loader and no user callback. The loader must not be exposed to other threads until binding completes.
 static bool can_publish(AOTLinkedClassTable* table, InstanceKlass* loader_klass, Handle loader,
                         outputStream* reason, JavaThread* current) {
   Array<InstanceKlass*>* classes = table->role_set(AOTLoaderRole::SYSTEM)->classes();
@@ -1020,12 +1001,8 @@ static void pin_set(Array<InstanceKlass*>* classes, Handle protection_domain) {
   }
   _class_states = NEW_C_HEAP_ARRAY(u1, classes->length(), mtClassShared);
   memset((void*)_class_states, CLASS_ARCHIVED, classes->length());
-  _class_progress = NEW_C_HEAP_ARRAY(u1, classes->length(), mtClassShared);
-  memset(_class_progress, PROGRESS_NONE, classes->length());
   _class_owner = NEW_C_HEAP_ARRAY(JavaThread*, classes->length(), mtClassShared);
   memset(_class_owner, 0, classes->length() * sizeof(JavaThread*));
-  _attempt_serial = NEW_C_HEAP_ARRAY(int, classes->length(), mtClassShared);
-  memset(_attempt_serial, 0, classes->length() * sizeof(int));
   _protection_domain = OopHandle(Universe::vm_global(), protection_domain());
   Atomic::release_store(&_set_classes, classes);
 }
@@ -1071,24 +1048,37 @@ static bool check_cp_marks(AOTLinkedClassTable* table, outputStream* reason) {
 }
 
 // Test-only pause of the first install of one class (lazy installation, -XX:+WhiteBoxAPI only):
-// -Djdk.test.aot.restorePause=<binary name>:after-claim|in-restore|before-define|after-insert (in-restore: on the CLD
-// list, the restore not finished, before the mirror; before-define: restored, before
+// -Djdk.test.aot.restorePause=<binary name>:after-claim|before-define|after-insert (before-define: restored, before
 // SystemDictionary::find_or_define_instance_class with its constraint check). The installing thread waits, holding no
 // VM lock and not the restore lock, until WhiteBox releases it (control()).
-enum RestorePausePoint { PAUSE_NONE, PAUSE_AFTER_CLAIM, PAUSE_IN_RESTORE, PAUSE_BEFORE_DEFINE, PAUSE_AFTER_INSERT };
+enum RestorePausePoint { PAUSE_NONE, PAUSE_AFTER_CLAIM, PAUSE_BEFORE_DEFINE, PAUSE_AFTER_INSERT };
 static Symbol* _pause_class = nullptr;
 static RestorePausePoint _pause_point = PAUSE_NONE;
 static volatile int _pause_state = 0; // 0: not reached, 1: paused, 2: released
 static volatile int _claim_waiters = 0;
+static int _fail_at_claim = 0;
+static bool _fail_without_message = false;
+static const char* _fail_before_define = nullptr;
+static int _fatal_after_install = 0;
 
-static void init_restore_pause() {
-  const char* value = WhiteBoxAPI ? Arguments::get_property("jdk.test.aot.restorePause") : nullptr;
+static void init_restore_options() {
+  if (!WhiteBoxAPI) {
+    return;
+  }
+  const char* claim = Arguments::get_property("jdk.test.aot.injectInstallFailureAtClaim");
+  _fail_at_claim = claim == nullptr ? 0 : atoi(claim);
+  const char* message = Arguments::get_property("jdk.test.aot.injectInstallFailureMessage");
+  _fail_without_message = message != nullptr && strcmp(message, "none") == 0;
+  _fail_before_define = Arguments::get_property("jdk.test.aot.injectFailureBeforeDefine");
+  const char* fatal = Arguments::get_property("jdk.test.aot.injectPublicationFailureAfter");
+  _fatal_after_install = fatal == nullptr ? 0 : atoi(fatal);
+
+  const char* value = Arguments::get_property("jdk.test.aot.restorePause");
   const char* colon = value == nullptr ? nullptr : strchr(value, ':');
   if (colon == nullptr) {
     return;
   }
   _pause_point = strcmp(colon + 1, "after-claim") == 0 ? PAUSE_AFTER_CLAIM :
-                 strcmp(colon + 1, "in-restore") == 0 ? PAUSE_IN_RESTORE :
                  strcmp(colon + 1, "before-define") == 0 ? PAUSE_BEFORE_DEFINE :
                  strcmp(colon + 1, "after-insert") == 0 ? PAUSE_AFTER_INSERT : PAUSE_NONE;
   stringStream name;
@@ -1109,7 +1099,6 @@ static void maybe_pause(Klass* ik, RestorePausePoint point, JavaThread* current)
   ResourceMark rm(current);
   log_info(aot)("Install of %s paused %s (WhiteBoxAPI)", ik->external_name(),
                 point == PAUSE_AFTER_CLAIM ? "after the claim" :
-                point == PAUSE_IN_RESTORE ? "in the restore (on the class loader data list)" :
                 point == PAUSE_BEFORE_DEFINE ? "before the define" : "after the dictionary insert");
   _pause_state = 1;
   ml.notify_all();
@@ -1118,101 +1107,8 @@ static void maybe_pause(Klass* ik, RestorePausePoint point, JavaThread* current)
   }
 }
 
-// Test-only failures of the restore and the define (-XX:+WhiteBoxAPI only):
-// -Djdk.test.aot.injectRestoreFailure=<binary name>:<point>[:<count>], point mirror (Klass::restore_unshareable_info,
-// after the class is on the CLD list, before its mirror; also array classes, e.g. [[Lp.C;), refs (resolved references
-// of the constant pool), addclass (before the ClassLoader.addClass call), addclass-after (after it). The first
-// <count> (default 1) arrivals at that point throw: OutOfMemoryError (Java heap) at mirror, refs and addclass-after,
-// StackOverflowError without a message at addclass. Only for the class of the system class loader. Read on first use, so that addclass and addclass-after also
-// apply to ordinary definitions (a comparison with -XX:AOTMode=off).
-
-// 0: not started, 1: initializing, 2: initialized.
-static volatile int _failure_init_state = 0;
-static Symbol* _failure_class = nullptr;
-static int _failure_point = AOTCustomSystemLoaderLinker::NO_FAILURE;
-static volatile int _failures_left = 0;
-
-static void init_restore_failure() {
-  const char* value = WhiteBoxAPI ? Arguments::get_property("jdk.test.aot.injectRestoreFailure") : nullptr;
-  const char* colon = value == nullptr ? nullptr : strchr(value, ':');
-  if (colon == nullptr) {
-    return;
-  }
-  const char* point = colon + 1;
-  const char* count = strchr(point, ':');
-  size_t point_len = count == nullptr ? strlen(point) : (size_t)(count - point);
-  _failure_point = strncmp(point, "mirror", point_len) == 0 && point_len == 6 ? AOTCustomSystemLoaderLinker::FAIL_MIRROR :
-                   strncmp(point, "refs", point_len) == 0 && point_len == 4 ? AOTCustomSystemLoaderLinker::FAIL_REFS :
-                   strncmp(point, "addclass", point_len) == 0 && point_len == 8 ? AOTCustomSystemLoaderLinker::FAIL_ADDCLASS :
-                   strncmp(point, "addclass-after", point_len) == 0 && point_len == 14 ? AOTCustomSystemLoaderLinker::FAIL_ADDCLASS_AFTER :
-                   AOTCustomSystemLoaderLinker::NO_FAILURE;
-  _failures_left = count == nullptr ? 1 : atoi(count + 1);
-  stringStream name;
-  for (const char* c = value; c < colon; c++) {
-    name.put(*c == '.' ? '/' : *c);
-  }
-  _failure_class = SymbolTable::new_permanent_symbol(name.base());
-}
-
-bool AOTCustomSystemLoaderLinker::should_inject_restore_failure(const Klass* k, RestoreFailurePoint point) {
-  if (!WhiteBoxAPI) {
-    return false;
-  }
-  if (Atomic::load_acquire(&_failure_init_state) != 2) {
-    if (Atomic::cmpxchg(&_failure_init_state, 0, 1) == 0) {
-      init_restore_failure();
-      Atomic::release_store(&_failure_init_state, 2);
-    } else {
-      while (Atomic::load_acquire(&_failure_init_state) != 2) {
-        os::naked_yield();
-      }
-    }
-  }
-  if (_failure_point != point || k->name() != _failure_class || Atomic::load(&_failures_left) <= 0 ||
-      k->class_loader() == nullptr || k->class_loader() != SystemDictionary::java_system_loader()) {
-    // only the system loader's class of that name (not a same-named class of another loader)
-    return false;
-  }
-  if (Atomic::sub(&_failures_left, 1) < 0) {
-    return false;
-  }
-  ResourceMark rm;
-  log_info(aot)("Injected restore failure at %s of %s (WhiteBoxAPI)",
-                point == FAIL_MIRROR ? "mirror" : point == FAIL_REFS ? "refs" :
-                point == FAIL_ADDCLASS ? "addclass" : "addclass-after", k->external_name());
-  return true;
-}
-
-// The publication index of k if it is the archived class of a pinned name of the bound loader, or -1.
-static int set_index_of(const InstanceKlass* k) {
-  Array<InstanceKlass*>* classes = Atomic::load_acquire(&_set_classes);
-  if (classes == nullptr || k->class_loader() == nullptr || k->class_loader() != bound_loader()) {
-    return -1;
-  }
-  int* index = _pinned->get(k->name());
-  return (index != nullptr && classes->at(*index) == k) ? *index : -1;
-}
-
-bool AOTCustomSystemLoaderLinker::is_added_to_loader(const InstanceKlass* k) {
-  int index = set_index_of(k);
-  return index >= 0 && _class_progress[index] == PROGRESS_ADDED;
-}
-
-void AOTCustomSystemLoaderLinker::note_added_to_loader(const InstanceKlass* k) {
-  int index = set_index_of(k);
-  if (index >= 0) {
-    assert(_class_progress[index] == PROGRESS_RESTORED, "added once, by the claimer");
-    _class_progress[index] = PROGRESS_ADDED;
-  }
-}
-
-// RedefineClasses adjusts every class on a CLD list (VM_RedefineClasses::AdjustAndCleanMetadata); a class of the set
-// that is not installed is on none, so a redefinition before its restore leaves its archived vtable, itable, default
-// methods, CP cache and MDO method links (and its array classes' vtables) naming old methods. Called after the restore,
-// when the class and its array classes are on the CLD list: a redefinition from now on walks them itself (at a
-// safepoint, also while the restore is unfinished), one completed before is visible in the flag read here; the
-// adjustments are idempotent (an old method maps to its latest version). upstream restore_unshareable_info already
-// re-initializes the vtable/itable and default methods when a class was redefined; repeated here for completeness.
+// RedefineClasses only visits classes on CLD lists. After restore has added this class and its arrays,
+// repair references missed by earlier redefinitions. Later redefinitions visit them directly.
 void AOTCustomSystemLoaderLinker::adjust_for_redefinitions(InstanceKlass* ik) {
 #if INCLUDE_JVMTI
   if (!JvmtiExport::has_redefined_a_class()) {
@@ -1262,17 +1158,7 @@ jint AOTCustomSystemLoaderLinker::old_method_entries_for_testing(Symbol* name) {
   return result;
 }
 
-void AOTCustomSystemLoaderLinker::maybe_pause_in_restore(Klass* k) {
-  if (_pause_point == PAUSE_IN_RESTORE && k->name() == _pause_class) {
-    maybe_pause(k, PAUSE_IN_RESTORE, JavaThread::current());
-  }
-}
-
-bool AOTCustomSystemLoaderLinker::is_resuming_restore() {
-  return _resuming_restore;
-}
-
-// WhiteBox: restore state of the archived class of a pinned name (0 ARCHIVED, 1 CLAIMED, 2 READY) << 8 | the
+// WhiteBox: restore state of the archived class of a pinned name (0 ARCHIVED, 1 CLAIMED, 2 READY, 4 WITHDRAWN) << 8 | the
 // init_state of that archived class; -1 if the name is not pinned. Reads the state without installing anything.
 jint AOTCustomSystemLoaderLinker::class_state(Symbol* name) {
   Array<InstanceKlass*>* classes = Atomic::load_acquire(&_set_classes);
@@ -1310,7 +1196,7 @@ jint AOTCustomSystemLoaderLinker::class_info_for_testing(Symbol* name, JavaThrea
       }
     }
   }
-  return info | (_class_progress[*index] << 8);
+  return info;
 }
 
 // WhiteBox: loader-constraint entry for (name, bound loader): 0 none, 1 without a class, 2 with a class (test support).
@@ -1356,49 +1242,17 @@ static void verify_cp_targets_installed(InstanceKlass* ik) {
 }
 #endif
 
-// Installs the archived class at index in the loader: first its supertypes of the set, then the class
-// itself under a claim, so that each class is installed exactly once even if several threads ask for it.
-// The claim owner never waits for another claim (the supertypes are installed before the claim), holds no
-// lock while it installs, and runs no loader code. A loader-constraint conflict found before the claim is
-// the ordinary LinkageError of the request. After the claim every failure is fatal: a claimed archived class
-// cannot be released, and its name is never defined from bytes instead.
-// Test-only (-XX:+WhiteBoxAPI): -Djdk.test.aot.injectInstallFailureAtClaim=<n> fails the install of the class
-// claimed n-th, after its claim and before it is installed (counted over all threads).
-static int injected_claim_failure() {
-  if (!WhiteBoxAPI) {
-    return 0;
-  }
-  const char* value = Arguments::get_property("jdk.test.aot.injectInstallFailureAtClaim");
-  return value == nullptr ? 0 : atoi(value);
-}
-// -Djdk.test.aot.injectInstallFailureMessage=none: the injected failure is a StackOverflowError without a message,
-// as the VM throws it (WhiteBoxAPI only).
-static bool injected_failure_without_message() {
-  const char* value = WhiteBoxAPI ? Arguments::get_property("jdk.test.aot.injectInstallFailureMessage") : nullptr;
-  return value != nullptr && strcmp(value, "none") == 0;
-}
 static volatile int _claims = 0;
 static volatile int _installs = 0;
-static int injected_failure_after();
 static void inject_publication_failure(InstanceKlass* ik, ClassLoaderData* loader_data, int count, TRAPS);
 
 static void claim(int index, InstanceKlass* ik, Handle loader, TRAPS);
 static void continue_install(int index, InstanceKlass* ik, Handle loader, TRAPS);
-static InstanceKlass* post_load_hook(int index, InstanceKlass* ik, Handle loader, bool* done, TRAPS);
+static void withdraw(int index, InstanceKlass* ik, const char* reason, bool restored, JavaThread* current);
 
 // The class defined for the name of a withdrawn class, if any (the ordinary path defines it otherwise).
 static InstanceKlass* defined_class(InstanceKlass* ik, Handle loader, JavaThread* current) {
   return SystemDictionary::find_instance_klass(current, ik->name(), loader);
-}
-
-// Called with AOTCustomSystemLoaderRestore_lock held.
-static bool in_hook_of_current_attempt(int index) {
-  for (HookFrame* f = _hooks_on_this_thread; f != nullptr; f = f->_next) {
-    if (f->_index == index && f->_serial == _attempt_serial[index]) {
-      return true;
-    }
-  }
-  return false;
 }
 
 static bool holds_loading_lock(Symbol* name, Handle loader, TRAPS) {
@@ -1411,26 +1265,43 @@ static bool holds_loading_lock(Symbol* name, Handle loader, TRAPS) {
   return lock.not_null() && ObjectSynchronizer::current_thread_holds_lock(THREAD, lock);
 }
 
-// A class that is not claimed and whose supertype of the set is withdrawn: its archived data names that supertype,
-// so it is withdrawn too (never restored: nothing to clean up).
-static void withdraw_unrestored(int index, InstanceKlass* ik, JavaThread* current) {
-  // A class is withdrawn only after the set is pinned (published _set_classes); nothing else installs it.
+// Only a class that has never been claimed can be withdrawn without an owner or cleanup.
+static bool withdraw_unrestored(int index, InstanceKlass* ik, const char* reason, JavaThread* current) {
   guarantee(Atomic::load_acquire(&_set_classes) != nullptr, "AOT-linked classes are withdrawn only from a pinned set");
   MonitorLocker ml(current, AOTCustomSystemLoaderRestore_lock);
-  if (_class_states[index] == CLASS_ARCHIVED) {
-    _class_states[index] = CLASS_WITHDRAWN;
-    ml.notify_all();
-    ResourceMark rm(current);
-    log_info(aot)("Withdrawn AOT-linked class %s of the custom system class loader: a supertype was withdrawn",
-                  ik->external_name());
+  if (_class_states[index] != CLASS_ARCHIVED) {
+    return false;
+  }
+  Atomic::release_store(&_class_states[index], (u1)CLASS_WITHDRAWN);
+  ml.notify_all();
+  ResourceMark rm(current);
+  log_info(aot)("Withdrawn AOT-linked class %s of the custom system class loader: %s", ik->external_name(), reason);
+  return true;
+}
+
+static void warn_class_file_load_hook_withdrawal() {
+  static volatile int warned = 0;
+  if (Atomic::cmpxchg(&warned, 0, 1) == 0) {
+    log_warning(aot)("Loading classes of the AOT-linked custom system loader set from bytes "
+                     "while ClassFileLoadHook is enabled");
   }
 }
 
-// Installs the archived class of the name (or follows its withdrawal) and returns the class now defined for the
-// name in the bound loader: the archived class, a class defined from bytes replaced by a ClassFileLoadHook, or null
-// (withdrawn, not defined yet: the loader defines it from its bytes).
+// Install a class after its archived supertypes. A withdrawn name is defined by the loader.
 static InstanceKlass* restore_class(int index, Handle loader, TRAPS) {
   InstanceKlass* ik = _set_classes->at(index);
+  u1 state = Atomic::load_acquire(&_class_states[index]);
+  if (state == CLASS_READY) {
+    return ik;
+  }
+  if (state == CLASS_WITHDRAWN) {
+    return defined_class(ik, loader, THREAD);
+  }
+  if (JvmtiExport::should_post_class_file_load_hook() &&
+      withdraw_unrestored(index, ik, "ClassFileLoadHook is enabled", THREAD)) {
+    warn_class_file_load_hook_withdrawal();
+    return nullptr;
+  }
   for (int j = -1; j < ik->local_interfaces()->length(); j++) {
     InstanceKlass* super = (j < 0) ? ik->java_super() : ik->local_interfaces()->at(j);
     if (super != nullptr && super->defined_by_other_loaders()) {
@@ -1439,7 +1310,7 @@ static InstanceKlass* restore_class(int index, Handle loader, TRAPS) {
       if (Atomic::load_acquire(&_class_states[*super_index]) != CLASS_READY) {
         Klass* resolved = SystemDictionary::resolve_or_fail(super->name(), loader, true, CHECK_NULL);
         if (Atomic::load_acquire(&_class_states[*super_index]) == CLASS_WITHDRAWN) {
-          withdraw_unrestored(index, ik, THREAD);
+          withdraw_unrestored(index, ik, "a supertype was withdrawn", THREAD);
         } else if (resolved != super || defined_class(super, loader, THREAD) != super) {
           ResourceMark rm(THREAD);
           THROW_MSG_NULL(vmSymbols::java_lang_LinkageError(),
@@ -1452,7 +1323,7 @@ static InstanceKlass* restore_class(int index, Handle loader, TRAPS) {
   bool recursive = false;
   {
     MonitorLocker ml(THREAD, AOTCustomSystemLoaderRestore_lock);
-    while (_class_states[index] != CLASS_ARCHIVED && _class_states[index] != CLASS_PENDING) {
+    while (_class_states[index] != CLASS_ARCHIVED) {
       if (_class_states[index] == CLASS_READY) {
         return ik;
       }
@@ -1460,11 +1331,7 @@ static InstanceKlass* restore_class(int index, Handle loader, TRAPS) {
         break;
       }
       if (_class_owner[index] == THREAD) {
-        if (in_hook_of_current_attempt(index)) {
-          break;
-        }
-        if (_class_progress[index] == PROGRESS_ADDED &&
-            SystemDictionary::find_instance_klass(THREAD, ik->name(), loader) == ik) {
+        if (defined_class(ik, loader, THREAD) == ik) {
           // ClassLoad runs after dictionary insertion and before READY.
           return ik;
         }
@@ -1478,7 +1345,6 @@ static InstanceKlass* restore_class(int index, Handle loader, TRAPS) {
     if (!recursive && _class_states[index] != CLASS_WITHDRAWN) {
       _class_states[index] = CLASS_CLAIMED;
       _class_owner[index] = THREAD;
-      _attempt_serial[index]++;
     }
   }
   if (recursive) {
@@ -1490,14 +1356,16 @@ static InstanceKlass* restore_class(int index, Handle loader, TRAPS) {
     return defined_class(ik, loader, THREAD);
   }
   if (JvmtiExport::should_post_class_file_load_hook()) {
-    bool done = false;
-    InstanceKlass* result = post_load_hook(index, ik, loader, &done, CHECK_NULL);
-    if (done) {
-      return result;
-    }
+    withdraw(index, ik, "ClassFileLoadHook is enabled", false, THREAD);
+    warn_class_file_load_hook_withdrawal();
+    return nullptr;
   }
-  if (_class_progress[index] == PROGRESS_NONE) {
-    claim(index, ik, loader, CHECK_NULL);
+  claim(index, ik, loader, THREAD);
+  if (HAS_PENDING_EXCEPTION) {
+    Handle error(THREAD, PENDING_EXCEPTION);
+    CLEAR_PENDING_EXCEPTION;
+    withdraw(index, ik, "installation failed at claim", false, THREAD);
+    THROW_HANDLE_NULL(error);
   }
   continue_install(index, ik, loader, CHECK_NULL);
   return ik;
@@ -1512,73 +1380,60 @@ static void claim(int index, InstanceKlass* ik, Handle loader, TRAPS) {
   }
   int claim = Atomic::add(&_claims, 1);
   maybe_pause(ik, PAUSE_AFTER_CLAIM, THREAD);
-  if (claim == injected_claim_failure()) {
+  if (claim == _fail_at_claim) {
     ResourceMark rm(THREAD);
     aot_log_error(aot)("Injected install failure after the claim of %s (claim %d), before it is installed", ik->external_name(), claim);
-    if (injected_failure_without_message()) {
+    if (_fail_without_message) {
       Exceptions::_throw_msg(THREAD, __FILE__, __LINE__, vmSymbols::java_lang_StackOverflowError(), nullptr);
     } else {
       Exceptions::_throw_msg(THREAD, __FILE__, __LINE__, vmSymbols::java_lang_InternalError(),
                              "injected install failure (WhiteBoxAPI)");
     }
-    AOTLinkedClassBulkLoader::exit_on_exception(THREAD);
+    return;
   }
-  _class_progress[index] = PROGRESS_CLAIMED;
   {
     ResourceMark rm(THREAD);
     log_info(aot, load)("%-5s %s", "custom", ik->external_name());
   }
 }
 
-// An exception of an attempt (restore, or define including its constraint check): what the attempt changed is kept
-// (the CLD claim, a partial or complete restore, a completed ClassLoader.addClass); constraints were cleaned up by
-// the define as for an ordinary definition (find_or_define_instance_class). The state becomes PENDING, the waiters
-// wake and the next claimer continues from the progress. The exception goes to the requester, as with ordinary loading.
-static void fail_attempt(int index, InstanceKlass* ik, JavaThread* current) {
-  assert(current->has_pending_exception(), "an attempt fails with an exception");
-  {
-    ResourceMark rm(current);
-    oop message = java_lang_Throwable::message(current->pending_exception());
-    log_info(aot)("Install of AOT-linked class %s of the custom system class loader failed (%s), to be continued: %s: %s",
-                  ik->external_name(), _class_progress[index] >= PROGRESS_RESTORED ? "define" : "restore",
-                  current->pending_exception()->klass()->external_name(),
-                  message != nullptr ? java_lang_String::as_utf8_string(message) : "(no message)");
-  }
-  MonitorLocker ml(current, AOTCustomSystemLoaderRestore_lock);
-  _class_states[index] = CLASS_PENDING;
-  ml.notify_all();
+// A failed installation leaves the original exception pending for the requesting thread.
+static void withdraw_after_failure(int index, InstanceKlass* ik, TRAPS) {
+  assert(HAS_PENDING_EXCEPTION, "an attempt fails with an exception");
+  Handle error(THREAD, PENDING_EXCEPTION);
+  CLEAR_PENDING_EXCEPTION;
+  withdraw(index, ik, "installation failed", true, THREAD);
+  THROW_HANDLE(error);
 }
 
-// The install from the progress reached: restore (first or repeated), define, READY. Exceptions: fail_attempt();
-// a result other than the archived class is an internal error (fatal).
 static void continue_install(int index, InstanceKlass* ik, Handle loader, TRAPS) {
-  assert(_class_states[index] == CLASS_CLAIMED && _class_progress[index] >= PROGRESS_CLAIMED, "claimed");
-  assert(!ik->has_archived_mirror_index(), "no archived mirror for a class of a custom loader: a restore consumes no archived data");
+  assert(_class_states[index] == CLASS_CLAIMED, "claimed");
+  assert(!ik->has_archived_mirror_index(), "no archived mirror for a class of a custom loader");
   assert(!_restoring_on_this_thread, "a restore does not start another restore");
   ClassLoaderData* loader_data = java_lang_ClassLoader::loader_data_acquire(loader());
   Handle protection_domain(THREAD, _protection_domain.resolve());
-  if (_class_progress[index] < PROGRESS_RESTORED) {
-    bool resume = _class_progress[index] == PROGRESS_RESTORING;
-    _class_progress[index] = PROGRESS_RESTORING;
-    DEBUG_ONLY(_restoring_on_this_thread = true;)
-    _resuming_restore = resume;
-    InstanceKlass* restored = SystemDictionaryShared::restore_aot_linked_custom_class(ik, loader, protection_domain,
-                                                                                      resume, THREAD);
-    _resuming_restore = false;
-    DEBUG_ONLY(_restoring_on_this_thread = false;)
-    if (HAS_PENDING_EXCEPTION) {
-      fail_attempt(index, ik, THREAD);
+  DEBUG_ONLY(_restoring_on_this_thread = true;)
+  InstanceKlass* restored = SystemDictionaryShared::restore_aot_linked_custom_class(ik, loader, protection_domain, THREAD);
+  DEBUG_ONLY(_restoring_on_this_thread = false;)
+  if (HAS_PENDING_EXCEPTION) {
+    withdraw_after_failure(index, ik, THREAD);
+    return;
+  }
+  if (restored != ik) {
+    aot_log_error(aot)("Unable to restore AOT-linked class %s of the custom system class loader", ik->external_name());
+    AOTLinkedClassBulkLoader::exit_on_failure("Unexpected failure when loading aot-linked classes.");
+  }
+
+  maybe_pause(ik, PAUSE_BEFORE_DEFINE, THREAD);
+  if (_fail_before_define != nullptr) {
+    ResourceMark rm(THREAD);
+    if (strcmp(_fail_before_define, ik->external_name()) == 0) {
+      Exceptions::_throw_oop(THREAD, __FILE__, __LINE__, Universe::out_of_memory_error_java_heap());
+      withdraw_after_failure(index, ik, THREAD);
       return;
     }
-    if (restored != ik) {
-      aot_log_error(aot)("Unable to restore AOT-linked class %s of the custom system class loader", ik->external_name());
-      AOTLinkedClassBulkLoader::exit_on_failure("Unexpected failure when loading aot-linked classes.");
-    }
-    _class_progress[index] = PROGRESS_RESTORED;
   }
-  maybe_pause(ik, PAUSE_BEFORE_DEFINE, THREAD);
-  // (not "restoring": the define runs ClassLoader.addClass and posts ClassLoad, where agents may run Java code that
-  // loads other classes, nested installs included)
+  // ClassLoader.addClass and ClassLoad callbacks can run Java code and trigger another install.
   InstanceKlass* actual = SystemDictionaryShared::define_aot_linked_custom_class(ik, loader, THREAD);
   if (HAS_PENDING_EXCEPTION) {
     if (SystemDictionary::find_instance_klass(THREAD, ik->name(), loader) == ik) {
@@ -1587,7 +1442,7 @@ static void continue_install(int index, InstanceKlass* ik, Handle loader, TRAPS)
       Atomic::release_store(&_class_states[index], (u1)CLASS_READY);
       ml.notify_all();
     } else {
-      fail_attempt(index, ik, THREAD);
+      withdraw_after_failure(index, ik, THREAD);
     }
     return;
   }
@@ -1597,7 +1452,7 @@ static void continue_install(int index, InstanceKlass* ik, Handle loader, TRAPS)
   }
   DEBUG_ONLY(verify_cp_targets_installed(ik);)
   int installed = Atomic::add(&_installs, 1);
-  if (installed == injected_failure_after()) {
+  if (installed == _fatal_after_install) {
     inject_publication_failure(ik, loader_data, installed, THREAD);
     AOTLinkedClassBulkLoader::exit_on_exception(THREAD);
   }
@@ -1609,10 +1464,8 @@ static void continue_install(int index, InstanceKlass* ik, Handle loader, TRAPS)
   }
 }
 
-// A withdrawn class that a PENDING attempt had restored (on the CLD list, mirror): what an ordinary failed define's
-// class gets from InstanceKlass::deallocate_contents — mirror orphaned and removed from the handles, class off the CLD
-// list — for the class and its array classes, at a safepoint; the metadata is shared and stays (never used again).
-// A mirror in ClassLoader.classes stays, orphaned, as for an ordinary failed define.
+// At a safepoint, detach the class and its arrays from the CLD and clear their mirror handles.
+// A mirror already in ClassLoader.classes stays orphaned, as after an ordinary failed define.
 class VM_AOTWithdrawRestoredClass : public VM_Operation {
   InstanceKlass* _ik;
 
@@ -1633,6 +1486,10 @@ class VM_AOTWithdrawRestoredClass : public VM_Operation {
   VMOp_Type type() const { return VMOp_AOTWithdrawRestoredClass; }
   void doit() {
     ClassLoaderData* loader_data = _ik->class_loader_data();
+    ConstantPoolCache* cache = _ik->constants()->cache();
+    if (cache != nullptr) {
+      cache->clear_resolved_references(loader_data);
+    }
     withdraw(loader_data, _ik);
     for (ArrayKlass* ak = _ik->array_klasses(); ak != nullptr; ak = ak->higher_dimension()) {
       withdraw(loader_data, ak);
@@ -1641,127 +1498,27 @@ class VM_AOTWithdrawRestoredClass : public VM_Operation {
 };
 
 // The archived class is not used for its name from now on (terminal); the claim ends, waiters wake.
-static void withdraw(int index, InstanceKlass* ik, const char* reason, JavaThread* current) {
-  // A class is withdrawn only after the set is pinned (published _set_classes); nothing else installs it.
+static void withdraw(int index, InstanceKlass* ik, const char* reason, bool restored, JavaThread* current) {
   guarantee(Atomic::load_acquire(&_set_classes) != nullptr, "AOT-linked classes are withdrawn only from a pinned set");
-  bool restored = _class_progress[index] >= PROGRESS_RESTORING;
-  {
-    MonitorLocker ml(current, AOTCustomSystemLoaderRestore_lock);
-    Atomic::release_store(&_class_states[index], (u1)CLASS_WITHDRAWN);
-    _class_owner[index] = current;
-    ml.notify_all();
-  }
-  {
-    ResourceMark rm(current);
-    log_info(aot)("Withdrawn AOT-linked class %s of the custom system class loader: %s%s", ik->external_name(), reason,
-                  restored ? " (restored by an earlier attempt: removed from the class loader data)" : "");
-  }
+  assert(!ik->is_loaded(), "a published class cannot be withdrawn");
   if (restored) {
     VM_AOTWithdrawRestoredClass op(ik);
     VMThread::execute(&op);
   }
-}
-
-// ClassFileLoadHook of an attempt, before anything else of it (the first attempt and every attempt of a PENDING
-// class, as each ordinary define parses and hooks), with the bytes the bound loader would define, no VM lock and no
-// restore monitor held. Unchanged bytes: *done stays false, the attempt continues with the archived class. Replaced
-// bytes: the class is defined from them by the ordinary define and the archived class withdrawn. Bytes that are not
-// those of the assembly: withdrawn, the loader defines the class from its bytes (with its own hook). A request for
-// the same class from inside the hook performs its own attempt (hook included); this attempt then reports the
-// ordinary duplicate definition.
-static InstanceKlass* post_load_hook(int index, InstanceKlass* ik, Handle loader, bool* done, TRAPS) {
-  ResourceMark rm(THREAD);
-  const char* stale = nullptr;
-  ClassFileStream* cfs = recorded_class_stream(ik, &stale, THREAD);
-  if (cfs == nullptr) {
-    withdraw(index, ik, stale, THREAD);
-    *done = true;
-    return defined_class(ik, loader, THREAD);
-  }
-  Handle protection_domain(THREAD, _protection_domain.resolve());
-  unsigned char* ptr = (unsigned char*)cfs->buffer();
-  unsigned char* end_ptr = ptr + cfs->length();
-  unsigned char* old_ptr = ptr;
-  JvmtiCachedClassFileData* cached_class_file = nullptr;
-  int serial;
   {
-    MonitorLocker ml(THREAD, AOTCustomSystemLoaderRestore_lock);
-    serial = _attempt_serial[index];
+    MonitorLocker ml(current, AOTCustomSystemLoaderRestore_lock);
+    assert(_class_states[index] == CLASS_CLAIMED && _class_owner[index] == current, "owned claim");
+    Atomic::release_store(&_class_states[index], (u1)CLASS_WITHDRAWN);
+    ml.notify_all();
   }
-  HookFrame frame = { index, serial, _hooks_on_this_thread };
-  _hooks_on_this_thread = &frame;
-  JvmtiExport::post_class_file_load_hook(ik->name(), loader, protection_domain, &ptr, &end_ptr, &cached_class_file);
-  _hooks_on_this_thread = frame._next;
-  if (HAS_PENDING_EXCEPTION) {
-    os::free(cached_class_file);
-    MonitorLocker ml(THREAD, AOTCustomSystemLoaderRestore_lock);
-    if (_attempt_serial[index] == serial &&
-        _class_states[index] == CLASS_CLAIMED && _class_owner[index] == THREAD) {
-      Atomic::release_store(&_class_states[index], (u1)CLASS_PENDING);
-      ml.notify_all();
-    }
-    return nullptr;
-  }
-
-  bool superseded = false;
-  bool by_other = false;
-  {
-    MonitorLocker ml(THREAD, AOTCustomSystemLoaderRestore_lock);
-    if (_attempt_serial[index] != serial) {
-      while (_class_states[index] == CLASS_CLAIMED) {
-        assert(_class_owner[index] != THREAD, "the attempts from inside the hook have returned");
-        by_other = true;
-        _claim_waiters++;
-        ml.wait();
-        _claim_waiters--;
-      }
-      u1 state = _class_states[index];
-      if (state == CLASS_READY || state == CLASS_WITHDRAWN) {
-        superseded = true;
-        by_other = by_other || _class_owner[index] != THREAD;
-      } else {
-        assert(state == CLASS_PENDING, "an attempt ends READY, PENDING or WITHDRAWN");
-        _class_states[index] = CLASS_CLAIMED;
-        _class_owner[index] = THREAD;
-        _attempt_serial[index]++;
-      }
-    }
-  }
-  if (superseded && by_other) {
-    *done = true;
-    os::free(cached_class_file);
-    return Atomic::load_acquire(&_class_states[index]) == CLASS_READY ? ik : defined_class(ik, loader, THREAD);
-  }
-  if (superseded) {
-    *done = true;
-    os::free(cached_class_file);
-    ClassLoaderData* loader_data = java_lang_ClassLoader::loader_data_acquire(loader());
-    THROW_MSG_NULL(vmSymbols::java_lang_LinkageError(),
-                   err_msg("loader %s attempted duplicate class definition for %s. (%s)", loader_data->loader_name_and_id(),
-                           ik->external_name(), ik->class_in_module_of_loader(false, true)));
-  }
-  if (ptr == old_ptr) {
-    os::free(cached_class_file);
-    return nullptr; // observed only: the archived class
-  }
-  *done = true;
-  InstanceKlass* defined = SystemDictionaryShared::define_custom_class_from_hook(ik->name(), loader, protection_domain,
-                                                                                 cfs->source(), ptr, end_ptr,
-                                                                                 cached_class_file, THREAD);
-  // From here on the archived class is not used for the name, whether the define succeeded or not (an ordinary
-  // retry parses and hooks again: the loader's own define does that for a withdrawn name).
-  Handle error(THREAD, PENDING_EXCEPTION);
-  CLEAR_PENDING_EXCEPTION;
-  withdraw(index, ik, "replaced by a ClassFileLoadHook", THREAD);
-  if (error.not_null()) {
-    THROW_HANDLE_NULL(error);
-  }
-  return defined;
+  ResourceMark rm(current);
+  log_info(aot)("Withdrawn AOT-linked class %s of the custom system class loader: %s%s", ik->external_name(), reason,
+                restored ? " (removed from the class loader data)" : "");
 }
 
 // Lazy installation: JVM_FindLoadedClass of the bound loader for a pinned name that is not installed yet.
 InstanceKlass* AOTCustomSystemLoaderLinker::find_or_restore(Symbol* name, Handle loader, TRAPS) {
-  if (Atomic::load_acquire(&_state) != PUBLISHED) { // the only entry that waits for the end of the binding
+  if (Atomic::load_acquire(&_state) != PUBLISHED) {
     return nullptr;
   }
   int index = pinned_index(name, loader());
@@ -1773,55 +1530,6 @@ InstanceKlass* AOTCustomSystemLoaderLinker::find_or_restore(Symbol* name, Handle
     return nullptr;
   }
   return restore_class(index, loader, THREAD);
-}
-// Install the archived class directly when the definition matches the archive.
-// Other bytes, and definitions without the lock, go through the ordinary parser before before_definition().
-InstanceKlass* AOTCustomSystemLoaderLinker::define_as_install(Symbol* name, Handle loader,
-                                                             Handle protection_domain,
-                                                             ClassFileStream* st, TRAPS) {
-  if (name == nullptr) {
-    return nullptr;
-  }
-  int index = pinned_index(name, loader());
-  if (index < 0) {
-    return nullptr;
-  }
-  u1 state = Atomic::load_acquire(&_class_states[index]);
-  if (state == CLASS_READY || state == CLASS_WITHDRAWN) {
-    return nullptr;
-  }
-  if (protection_domain.not_null() && protection_domain() != _protection_domain.resolve()) {
-    return nullptr;
-  }
-  InstanceKlass* ik = _set_classes->at(index);
-  RunTimeClassInfo* record = RunTimeClassInfo::get_for(ik);
-  if (st->length() != record->crc()->_clsfile_size ||
-      ClassLoader::crc32(0, (const char*)st->buffer(), st->length()) != record->crc()->_clsfile_crc32) {
-    return nullptr;
-  }
-  bool locked = holds_loading_lock(name, loader, CHECK_NULL);
-  if (!locked) {
-    return nullptr;
-  }
-  return restore_class(index, loader, THREAD);
-}
-
-// The caller has parsed the bytes of a definition that is not the install of the archived class. Withdraws the class
-// if nobody installs it now (ARCHIVED, or PENDING after a failed attempt): the definition continues as without the
-// cache, and subtypes of the set are withdrawn when requested.
-static bool withdraw_for_definition(int index, const char* reason, JavaThread* current) {
-  {
-    MonitorLocker ml(current, AOTCustomSystemLoaderRestore_lock);
-    u1 state = _class_states[index];
-    if ((state != CLASS_ARCHIVED && state != CLASS_PENDING) || _set_classes->at(index)->is_loaded()) {
-      return false;
-    }
-    _class_states[index] = CLASS_CLAIMED;
-    _class_owner[index] = current;
-    _attempt_serial[index]++;
-  }
-  withdraw(index, _set_classes->at(index), reason, current);
-  return true;
 }
 
 void AOTCustomSystemLoaderLinker::before_definition(Symbol* name, Handle loader, TRAPS) {
@@ -1834,9 +1542,10 @@ void AOTCustomSystemLoaderLinker::before_definition(Symbol* name, Handle loader,
     return;
   }
   bool locked = holds_loading_lock(name, loader, CHECK);
+  InstanceKlass* ik = _set_classes->at(index);
   if (locked) {
     // A claim of this thread (a definition from inside its own attempt) keeps the install path and its reentry rules.
-    if (!withdraw_for_definition(index, "defined from other bytes under the class-loading lock of its name", THREAD)) {
+    if (!withdraw_unrestored(index, ik, "defined from bytes under the class-loading lock of its name", THREAD)) {
       restore_class(index, loader, THREAD);
     }
     return;
@@ -1845,7 +1554,7 @@ void AOTCustomSystemLoaderLinker::before_definition(Symbol* name, Handle loader,
   // claimed or waited for, since the locks the definer holds are unknown. The ordinary define makes the definition
   // unique, as without the cache.
   for (;;) {
-    if (withdraw_for_definition(index, "defined from bytes without the class-loading lock of its name", THREAD)) {
+    if (withdraw_unrestored(index, ik, "defined from bytes without the class-loading lock of its name", THREAD)) {
       return;
     }
     state = Atomic::load_acquire(&_class_states[index]);
@@ -1879,17 +1588,7 @@ bool AOTCustomSystemLoaderLinker::is_restoring() {
 }
 #endif
 
-// Test-only fault injection, available only with -XX:+WhiteBoxAPI: with
-// -Djdk.test.aot.injectPublicationFailureAfter=<n>, publish() fails after the n-th class has entered the
-// loader's dictionary, through the same exit path as any other failure after the point of no return.
-static int injected_failure_after() {
-  if (!WhiteBoxAPI) {
-    return 0;
-  }
-  const char* value = Arguments::get_property("jdk.test.aot.injectPublicationFailureAfter");
-  return value == nullptr ? 0 : atoi(value);
-}
-
+// Test-only fatal failure after the class enters the loader's dictionary.
 static void inject_publication_failure(InstanceKlass* ik, ClassLoaderData* loader_data, int count, TRAPS) {
   InstanceKlass* found;
   {
@@ -1941,11 +1640,9 @@ static void publish(AOTLinkedClassTable* table, Handle loader, Handle protection
   if (HAS_PENDING_EXCEPTION) {
     AOTLinkedClassBulkLoader::exit_on_exception(THREAD);
   }
-  init_restore_pause();
-  // Installed on request (JVM_FindLoadedClass, definitions from bytes), with their supertypes. A name is pinned from
-  // pin_set on (definitions from bytes see it); find_or_restore installs only after the binding (PUBLISHED).
-  // Not linked here: linking checks verification constraints, which may call the loader.
-  // The classes are linked on first use, as on the ordinary path.
+  init_restore_options();
+  // Names are pinned during binding. Class lookup installs classes only after binding completes.
+  // Linking stays on the first-use path because verification constraints can call the loader.
 }
 
 // A call that is not the registration of the system loader: refused without touching the state.
@@ -2038,6 +1735,9 @@ jint AOTCustomSystemLoaderLinker::register_loader(Handle loader, Handle profile,
   stringStream install_reason;
   if (!can_publish(table, table->role_set(AOTLoaderRole::SYSTEM)->loader_klass(), loader, &install_reason, THREAD)) {
     return decline(install_reason.base(), replay);
+  }
+  if (JvmtiExport::should_post_class_file_load_hook()) {
+    return decline("ClassFileLoadHook is enabled", replay);
   }
   Handle protection_domain = default_domain(loader, THREAD);
   if (protection_domain.is_null()) {

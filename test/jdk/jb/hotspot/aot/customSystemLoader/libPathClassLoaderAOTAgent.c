@@ -25,8 +25,7 @@
 #include <stdio.h>
 #include "jvmti.h"
 
-// Creates a JVMTI environment without capabilities or events. It does not prevent the mapping of the AOT cache;
-// the eager publication of the custom system loader's classes declines it.
+// Open a JVMTI environment without enabling any events. This must not prevent SYSTEM binding.
 JNIEXPORT jint JNICALL
 Agent_OnLoad(JavaVM* vm, char* options, void* reserved) {
     jvmtiEnv* jvmti = NULL;

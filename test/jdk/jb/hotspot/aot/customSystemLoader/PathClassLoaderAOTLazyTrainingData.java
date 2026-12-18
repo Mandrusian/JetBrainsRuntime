@@ -24,9 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: lazy installation with an archived builtin profile that points to a SYSTEM-set class:
- *          C2 compiles the builtin method while the class is not installed, then the class is installed,
- *          used, the method is compiled again and a GC with a class unloading cleans all MethodData
+ * @summary Use archived profiles that reference SYSTEM classes after those classes are installed.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.compiler2.enabled

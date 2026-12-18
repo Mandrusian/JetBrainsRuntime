@@ -24,12 +24,7 @@
 
 /*
  * @test
- * @summary JBR-10798: the record of the custom system loader is invalidated during training (check_mutation; here an
- *          injection of the same invalidation) between the classification of the loader of a class and the
- *          recording of that class's loader constraint. The identity of the registered loader stays stable: the
- *          constraint keeps the custom loader type (no assert, no app loader type), the run continues, and the
- *          assembly of that configuration contains no SYSTEM set; the cache works without it. Overlapping
- *          invalidations (16 threads call setTransformer at once) invalidate the record exactly once.
+ * @summary Keep the loader identity stable when its training record is invalidated.
  * @requires vm.cds.supports.aot.class.linking
  * @requires vm.cds.write.archived.java.heap
  * @requires vm.flagless
